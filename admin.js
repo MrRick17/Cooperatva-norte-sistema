@@ -47,6 +47,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (destino === 'contabilidad') renderizarContabilidad();
             else if (destino === 'caja') renderizarCajaYBancos();
+            else if (destino === 'colecta') renderizarColecta();
         });
     });
 
@@ -57,6 +58,55 @@ document.addEventListener('DOMContentLoaded', () => {
     // NUEVO: Diccionario para guardar el saldo inicial de CADA mes
     let saldosInicialesBs = {}; 
     let historialDepositos = [];
+    // NUEVO: colectas ingresadas manualmente
+    let historialColectas = [];
+
+    // Datos de Caja y Colecta viven en su propio documento (cooperativa/finanzas)
+    // para que ninguna otra pantalla (ej. Secretaría) pueda sobrescribirlos.
+    const refFinanzas = db.collection("cooperativa").doc("finanzas");
+
+    function escucharFinanzasEnTiempoReal() {
+        refFinanzas.onSnapshot(async (docSnap) => {
+            if (docSnap.exists) {
+                const data = docSnap.data();
+                saldosInicialesBs = data.saldosInicialesBs || {};
+                historialDepositos = data.historialDepositos || [];
+                historialColectas = data.historialColectas || [];
+                actualizarPantalla();
+            } else {
+                // Primera vez: migrar lo que hubiera en el documento anterior (si existe)
+                try {
+                    const viejo = await db.collection("cooperativa").doc("directorio").get();
+                    const d = viejo.exists ? viejo.data() : {};
+                    let saldos = d.saldosInicialesBs || {};
+                    if (d.efectivoAnteriorBs !== undefined && Object.keys(saldos).length === 0) {
+                        saldos[new Date().toISOString().slice(0, 7)] = d.efectivoAnteriorBs;
+                    }
+                    await refFinanzas.set({
+                        saldosInicialesBs: saldos,
+                        historialDepositos: d.historialDepositos || [],
+                        historialColectas: []
+                    });
+                } catch (err) {
+                    console.error("Error creando documento de finanzas:", err);
+                }
+            }
+        }, (error) => {
+            console.error("Error Firestore (finanzas):", error);
+            mostrarToast("❌ Error de red", "No se pudo sincronizar Caja y Colecta.");
+        });
+    }
+
+    async function guardarFinanzas() {
+        if (!navigator.onLine) {
+            throw new Error("No hay conexión a internet.");
+        }
+        await refFinanzas.set({
+            saldosInicialesBs: saldosInicialesBs,
+            historialDepositos: historialDepositos,
+            historialColectas: historialColectas
+        });
+    }
 
     function escucharNubeEnTiempoReal() {
         db.collection("cooperativa").doc("directorio").onSnapshot((docSnap) => {
@@ -65,14 +115,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 clientes = data.listaAfiliados || [];
                 ingresosTotalesUSD = data.ingresosUSD || 0;
                 historialPagos = data.historialPagos || [];
-                historialDepositos = data.historialDepositos || [];
-                
-                // MIGRACIÓN: Si existía el saldo viejo, lo pasamos a la nueva estructura de meses
-                saldosInicialesBs = data.saldosInicialesBs || {};
-                const mesActual = new Date().toISOString().slice(0, 7);
-                if (data.efectivoAnteriorBs !== undefined && Object.keys(saldosInicialesBs).length === 0) {
-                    saldosInicialesBs[mesActual] = data.efectivoAnteriorBs;
-                }
                 
                 actualizarPantalla();
 
@@ -81,7 +123,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (loader) loader.classList.add('oculto');
             } else {
                 db.collection("cooperativa").doc("directorio").set({
-                    listaAfiliados: [], ingresosUSD: 0, historialPagos: [], saldosInicialesBs: {}, historialDepositos: []
+                    listaAfiliados: [], ingresosUSD: 0, historialPagos: []
                 });
             }
         }, (error) => {
@@ -97,10 +139,8 @@ document.addEventListener('DOMContentLoaded', () => {
         await db.collection("cooperativa").doc("directorio").set({
             listaAfiliados: clientes,
             ingresosUSD: ingresosTotalesUSD,
-            historialPagos: historialPagos,
-            saldosInicialesBs: saldosInicialesBs,
-            historialDepositos: historialDepositos
-        });
+            historialPagos: historialPagos
+        }, { merge: true });
     }
 
     const actualizarPantalla = () => {
@@ -144,6 +184,7 @@ document.addEventListener('DOMContentLoaded', () => {
         renderizarDirectorio(buscadorAdmin ? buscadorAdmin.value : '');
         renderizarContabilidad();
         renderizarCajaYBancos();
+        renderizarColecta();
     };
 
     const renderizarRevisiones = (lista) => {
@@ -291,6 +332,9 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         historialDepositos.forEach(d => {
             if (d.fecha) mesesSet.add(d.fecha.slice(0, 7));
+        });
+        historialColectas.forEach(c => {
+            if (c.fecha) mesesSet.add(c.fecha.slice(0, 7));
         });
 
         return Array.from(mesesSet).sort().reverse();
@@ -476,7 +520,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         try {
             saldosInicialesBs[mesSeleccionado] = parseFloat(document.getElementById('input-saldo-anterior').value) || 0;
-            await guardarNube();
+            await guardarFinanzas();
             document.getElementById('modal-saldo-anterior').style.display = 'none';
             mostrarToast("Saldo Actualizado", `Balance inicial guardado para el mes ${mesSeleccionado}.`);
         } catch (error) {
@@ -512,7 +556,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 monto: parseFloat(document.getElementById('deposito-monto').value) || 0,
                 referencia: document.getElementById('deposito-ref').value.trim()
             });
-            await guardarNube();
+            await guardarFinanzas();
             document.getElementById('modal-deposito').style.display = 'none';
             mostrarToast("Depósito Registrado", "Guardado exitosamente en la nube.");
         } catch (error) {
@@ -530,10 +574,111 @@ document.addEventListener('DOMContentLoaded', () => {
             const historialBackup = [...historialDepositos];
             try {
                 historialDepositos = historialDepositos.filter(d => d.id !== id);
-                await guardarNube();
+                await guardarFinanzas();
                 mostrarToast("Depósito Eliminado", "Borrado con éxito.");
             } catch(error) {
                 historialDepositos = historialBackup;
+                mostrarToast("❌ Error", "No se borró.");
+            }
+        }
+    };
+
+    // ==========================================
+    // LÓGICA DE COLECTA
+    // ==========================================
+    const renderizarColecta = () => {
+        const vistaColecta = document.getElementById('vista-colecta');
+        if (!vistaColecta || vistaColecta.style.display === 'none') return;
+
+        const mesSeleccionado = poblarSelectMes('filtro-mes-colecta');
+        const colectasDelMes = historialColectas.filter(c => c.fecha && c.fecha.startsWith(mesSeleccionado));
+        const totalColecta = colectasDelMes.reduce((acc, c) => acc + (parseFloat(c.monto) || 0), 0);
+
+        // Transferencias del mes (solo lectura, tal como se ven en Contabilidad)
+        let totalTransferencias = 0;
+        historialPagos.forEach(p => {
+            const f = p.fechaPagoReal || p.fechaPagoReporte;
+            if (f && f.startsWith(mesSeleccionado) && p.metodo === 'transferencia') {
+                totalTransferencias += (p.montoTotalUSD * (p.tasaManual || 1));
+            }
+        });
+
+        document.getElementById('kpi-colecta-transf').textContent = `${formatoMoneda(totalTransferencias)} Bs`;
+        document.getElementById('kpi-colecta-total').textContent = `${formatoMoneda(totalColecta)} Bs`;
+        document.getElementById('kpi-colecta-combinado').textContent = `${formatoMoneda(totalTransferencias + totalColecta)} Bs`;
+
+        const tabla = document.getElementById('tabla-historial-colecta');
+        tabla.innerHTML = '';
+        const ordenadas = [...colectasDelMes].sort((a, b) => (b.fecha || '').localeCompare(a.fecha || '') || b.id - a.id);
+
+        if (ordenadas.length === 0) {
+            tabla.innerHTML = `<tr><td colspan="4" style="text-align:center; padding:15px; color:#6B7280;">Aún no has registrado colectas este mes.</td></tr>`;
+        } else {
+            ordenadas.forEach(c => {
+                tabla.innerHTML += `
+                    <tr style="border-bottom: 1px solid #F3F4F6;">
+                        <td style="padding: 10px; font-weight:bold; color:#10B981;">${c.fecha || '-'}</td>
+                        <td style="padding: 10px; color:#4B5563;">${c.descripcion || 'Colecta'}</td>
+                        <td style="padding: 10px; font-weight:bold; color:#1F2937;">${formatoMoneda(c.monto)} Bs</td>
+                        <td style="padding: 10px; text-align: right;">
+                            <button onclick="eliminarColecta(${c.id})" style="background:none; border:none; color:#EF4444; cursor:pointer; font-size:1.1rem;" title="Eliminar Colecta"><i class="fa-solid fa-trash"></i></button>
+                        </td>
+                    </tr>
+                `;
+            });
+        }
+    };
+
+    document.getElementById('filtro-mes-colecta')?.addEventListener('change', renderizarColecta);
+
+    window.abrirModalColecta = () => {
+        document.getElementById('form-colecta').reset();
+        document.getElementById('colecta-fecha').value = new Date().toISOString().split('T')[0];
+        document.getElementById('modal-colecta').style.display = 'flex';
+    };
+    document.getElementById('cerrar-modal-colecta')?.addEventListener('click', () => document.getElementById('modal-colecta').style.display = 'none');
+
+    document.getElementById('form-colecta')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (!navigator.onLine) return mostrarToast("⚠️ Sin Conexión", "Requieres internet para registrar la colecta.");
+
+        const monto = parseFloat(document.getElementById('colecta-monto').value) || 0;
+        if (monto <= 0) return mostrarToast("Error", "Ingresa un monto mayor a 0.");
+
+        const btnSubmit = e.target.querySelector('button[type="submit"]');
+        const originalText = btnSubmit.innerHTML;
+        btnSubmit.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Guardando...';
+        btnSubmit.disabled = true;
+
+        try {
+            historialColectas.push({
+                id: Date.now(),
+                fecha: document.getElementById('colecta-fecha').value,
+                monto: monto,
+                descripcion: document.getElementById('colecta-desc').value.trim()
+            });
+            await guardarFinanzas();
+            document.getElementById('modal-colecta').style.display = 'none';
+            mostrarToast("Colecta Registrada", "Se sumó a las transferencias del mes.");
+        } catch (error) {
+            historialColectas.pop();
+            mostrarToast("❌ Error", "Fallo al registrar la colecta.");
+        } finally {
+            btnSubmit.innerHTML = originalText;
+            btnSubmit.disabled = false;
+        }
+    });
+
+    window.eliminarColecta = async (id) => {
+        if (!navigator.onLine) return mostrarToast("⚠ Error", "Sin conexión. No se borrará.");
+        if (confirm("¿Estás seguro de que deseas eliminar esta colecta? El total combinado se recalculará.")) {
+            const colectasBackup = [...historialColectas];
+            try {
+                historialColectas = historialColectas.filter(c => c.id !== id);
+                await guardarFinanzas();
+                mostrarToast("Colecta Eliminada", "Borrada con éxito.");
+            } catch (error) {
+                historialColectas = colectasBackup;
                 mostrarToast("❌ Error", "No se borró.");
             }
         }
@@ -831,5 +976,6 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
+    escucharFinanzasEnTiempoReal();
     escucharNubeEnTiempoReal();
 });
