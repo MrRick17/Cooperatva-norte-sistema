@@ -14,13 +14,16 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     const db = firebase.firestore();
 
-    db.enablePersistence().catch((err) => {
-        console.warn("Persistencia offline inactiva o con errores:", err);
+    db.enablePersistence({ synchronizeTabs: true }).catch((err) => {
+        console.warn("Persistencia offline:", err.code);
     });
 
+    const refDirectorio = db.collection("cooperativa").doc("directorio");
+    const colAfiliados = refDirectorio.collection("afiliados");
+    const colPagos = refDirectorio.collection("pagos");
+
     let clientes = [];
-    let ingresosTotalesUSD = 0;
-    let historialPagos = [];
+    let pagosEnRevision = [];
 
     window.mostrarToast = (titulo, mensaje) => {
         const toast = document.getElementById('toast-notificacion');
@@ -32,34 +35,33 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     function escucharNubeEnTiempoReal() {
-        db.collection("cooperativa").doc("directorio").onSnapshot((docSnap) => {
-            if (docSnap.exists) {
-                const data = docSnap.data();
-                clientes = data.listaAfiliados || [];
-                ingresosTotalesUSD = data.ingresosUSD || 0;
-                historialPagos = data.historialPagos || [];
-                
-                const buscador = document.getElementById('buscador-clientes');
-                renderizarClientes(buscador ? buscador.value : '');
+        let afiliadosListos = false;
+        let pagosListos = false;
 
-                // Ocultar la pantalla de carga cuando los datos ya estén listos
+        const actualizarVista = () => {
+            const buscador = document.getElementById('buscador-clientes');
+            renderizarClientes(buscador ? buscador.value : '');
+            if (afiliadosListos && pagosListos) {
                 const loader = document.getElementById('global-loader');
                 if (loader) loader.classList.add('oculto');
             }
-        }, (error) => {
-            console.error("Error Firebase:", error);
-            mostrarToast("Error", "Problemas de conexión con la base de datos.");
-        });
-    }
+        };
 
-    async function guardarNube() {
-        if (!navigator.onLine) {
-            throw new Error("No hay conexión a internet.");
-        }
-        await db.collection("cooperativa").doc("directorio").set({
-            listaAfiliados: clientes,
-            ingresosUSD: ingresosTotalesUSD,
-            historialPagos: historialPagos
+        colAfiliados.onSnapshot((snapshot) => {
+            clientes = snapshot.docs.map(doc => doc.data());
+            afiliadosListos = true;
+            actualizarVista();
+        }, (error) => {
+            console.error("Error Firebase Afiliados:", error);
+            mostrarToast("Error", "Problemas de conexión al cargar afiliados.");
+        });
+
+        colPagos.where("estado", "==", "revision").onSnapshot((snapshot) => {
+            pagosEnRevision = snapshot.docs.map(doc => doc.data());
+            pagosListos = true;
+            actualizarVista();
+        }, (error) => {
+            console.error("Error Firebase Pagos:", error);
         });
     }
 
@@ -79,12 +81,16 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         filtrados.forEach(c => {
-            let badgeClass = c.estado === 'aldia' ? 'badge-aldia' : (c.estado === 'revision' ? 'badge-revision' : 'badge-vencida');
-            let estadoTexto = c.estado === 'aldia' ? 'Al Día' : (c.estado === 'revision' ? 'En Revisión' : 'Atrasado');
+            const reportesPendientes = pagosEnRevision.filter(p => p.clienteId == c.id || p.cedula === c.cedula);
+            const tieneRevision = reportesPendientes.length > 0;
+
+            let badgeClass = tieneRevision ? 'badge-revision' : (c.estado === 'aldia' ? 'badge-aldia' : 'badge-vencida');
+            let estadoTexto = tieneRevision ? `En Revisión (${reportesPendientes.length})` : (c.estado === 'aldia' ? 'Al Día' : 'Atrasado');
+            let cardClass = tieneRevision ? 'card-revision' : (c.estado === 'atrasado' ? 'card-alerta' : 'card-ok');
             let fechaF = c.fechaVencimiento ? new Date(c.fechaVencimiento).toLocaleDateString('es-ES') : 'N/A';
 
             grid.innerHTML += `
-                <div class="cliente-card ${c.estado === 'atrasado' ? 'card-alerta' : (c.estado === 'revision' ? 'card-revision' : 'card-ok')}">
+                <div class="cliente-card ${cardClass}">
                     <div class="cliente-card__header">
                         <div>
                             <h3 style="margin:0; font-size:1.1rem; color:#1F2937;">${c.nombre}</h3>
@@ -95,12 +101,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     </div>
                     <div class="cliente-servicios" style="background:#F9FAFB; padding:12px; border-radius:8px; margin:15px 0;">
                         <p style="margin:0; font-size:0.85rem;"><i class="fa-solid fa-calendar" style="color:#006412;"></i> Vence: <strong>${fechaF}</strong></p>
+                        ${tieneRevision ? `<p style="margin:6px 0 0 0; font-size:0.78rem; color:#B49020;"><i class="fa-solid fa-clock"></i> Tiene ${reportesPendientes.length} pago(s) esperando aprobación.</p>` : ''}
                     </div>
                     <div class="cliente-card__actions">
-                        ${c.estado !== 'revision' 
-                            ? `<button class="btn-accion-cliente" onclick="abrirModalPago(${c.id}, '${(c.nombre || '').replace(/'/g, "\\'")}')" style="background:#006412; color:white; border:none; border-radius: 6px; padding: 10px 0; cursor: pointer; font-weight:600;"><i class="fa-solid fa-file-invoice-dollar"></i> Reportar Pago</button>` 
-                            : `<button class="btn-accion-cliente" disabled style="background:#E5E7EB; color:#9CA3AF; border-radius: 6px; padding: 10px 0; font-weight:600;"><i class="fa-solid fa-clock"></i> Esperando Aprobación</button>`
-                        }
+                        <button class="btn-accion-cliente" onclick="abrirModalPago(${c.id}, '${(c.nombre || '').replace(/'/g, "\\'")}')" style="background:#006412; color:white; border:none; border-radius: 6px; padding: 10px 0; cursor: pointer; font-weight:600;"><i class="fa-solid fa-file-invoice-dollar"></i> Reportar Pago</button>
                     </div>
                 </div>
             `;
@@ -203,14 +207,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if(modalPago) modalPago.style.display = 'none'; 
     });
 
-    // === GUARDADO PROTEGIDO PARA REPORTAR PAGO ===
+    // === GUARDADO INDIVIDUAL DE PAGO EN REVISIÓN ===
     document.getElementById('form-pago')?.addEventListener('submit', async (e) => {
         e.preventDefault();
-        
-        if (!navigator.onLine) {
-            mostrarToast("⚠️ Sin Conexión", "Conéctate a internet para enviar el pago y evitar pérdidas.");
-            return;
-        }
 
         const btnSubmit = e.target.querySelector('button[type="submit"]');
         const originalText = btnSubmit.innerHTML;
@@ -230,27 +229,43 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        const index = clientes.findIndex(c => c.id === id);
-        if (index > -1 && montoFinalUSD > 0) {
+        const cliente = clientes.find(c => c.id === id);
+        if (cliente && montoFinalUSD > 0) {
             
             btnSubmit.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Guardando...';
             btnSubmit.disabled = true;
 
             try {
-                // Guardado de respaldo en caso de fallo
-                const clienteCopia = JSON.parse(JSON.stringify(clientes[index]));
+                const idPagoNuevo = Date.now();
+                const tieneFunerario = cliente.tieneFunerario !== false;
+                const montoFunerario = (cliente.numeroAsociado == '1974') ? 10 : 5;
+                const funerarioUSD = tieneFunerario ? (montoFunerario * meses) : 0;
+                const adminUSD = 2 * meses;
+                const proteccionUSD = (cliente.tieneCremacion ? 7 : 2) * meses;
+                const ahorrosUSD = Math.max(0, montoFinalUSD - funerarioUSD - adminUSD - proteccionUSD);
 
-                clientes[index].estado = 'revision';
-                clientes[index].montoPendiente = montoFinalUSD;
-                clientes[index].fechaPagoReporte = fechaReporte;
-                clientes[index].fechaPagoReal = fechaReal;
-                clientes[index].mesesReportados = meses;
-                clientes[index].metodoPagoReporte = metodo;
-                clientes[index].referenciaReporte = referencia;
-                clientes[index].tasaReporte = tasaManualSeleccionada;
-                clientes[index].numeroFactura = numeroFactura;
-
-                await guardarNube();
+                await colPagos.doc(String(idPagoNuevo)).set({
+                    idPago: idPagoNuevo,
+                    clienteId: cliente.id,
+                    clienteNombre: cliente.nombre,
+                    cedula: cliente.cedula,
+                    numeroAsociado: cliente.numeroAsociado || '',
+                    tieneFunerario: tieneFunerario,
+                    tieneCremacion: cliente.tieneCremacion === true,
+                    numeroFactura: numeroFactura || 'S/N',
+                    fechaPagoReporte: fechaReporte,
+                    fechaPagoReal: fechaReal,
+                    meses: meses,
+                    metodo: metodo,
+                    referencia: referencia,
+                    montoTotalUSD: montoFinalUSD,
+                    funerarioUSD: funerarioUSD,
+                    adminUSD: adminUSD,
+                    proteccionUSD: proteccionUSD,
+                    ahorrosUSD: ahorrosUSD,
+                    tasaManual: tasaManualSeleccionada,
+                    estado: 'revision'
+                });
                 
                 if(modalPago) modalPago.style.display = 'none';
                 mostrarToast("¡Pago Reportado!", "Se guardó en la nube y se envió a revisión.");
@@ -258,9 +273,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             } catch (error) {
                 console.error(error);
-                mostrarToast("❌ Error Crítico", "No se guardó el pago. Verifica tu conexión.");
-                // Si falla, revertimos el cambio para que pueda intentarlo de nuevo
-                if (typeof clienteCopia !== 'undefined') clientes[index] = clienteCopia;
+                mostrarToast("❌ Error", "No se pudo registrar el pago.");
             } finally {
                 btnSubmit.innerHTML = originalText;
                 btnSubmit.disabled = false;
@@ -289,11 +302,6 @@ document.addEventListener('DOMContentLoaded', () => {
     if(formClienteSec) {
         formClienteSec.addEventListener('submit', async (e) => {
             e.preventDefault();
-            
-            if (!navigator.onLine) {
-                mostrarToast("⚠️ Sin Conexión", "Conéctate a internet para guardar el afiliado de forma segura.");
-                return;
-            }
 
             const btnSubmit = e.target.querySelector('button[type="submit"]');
             const originalText = btnSubmit.innerHTML;
@@ -303,9 +311,10 @@ document.addEventListener('DOMContentLoaded', () => {
             try {
                 const fechaInput = document.getElementById('cli-vence').value;
                 let timestampVencimiento = fechaInput ? new Date(`${fechaInput}T23:59:59`).getTime() : Date.now() + (28 * 86400000);
+                const nuevoId = Date.now();
 
-                const nuevoAfiliado = {
-                    id: Date.now(),
+                await colAfiliados.doc(String(nuevoId)).set({
+                    id: nuevoId,
                     nombre: document.getElementById('cli-nombre').value.trim(),
                     cedula: document.getElementById('cli-cedula').value.trim(),
                     numeroAsociado: document.getElementById('cli-asociado').value.trim(),
@@ -316,19 +325,15 @@ document.addEventListener('DOMContentLoaded', () => {
                     fechaVencimiento: timestampVencimiento,
                     estado: 'aldia',
                     montoPendiente: 0
-                };
-
-                clientes.push(nuevoAfiliado);
-                await guardarNube();
+                });
 
                 formClienteSec.reset();
                 if(modalClienteSec) modalClienteSec.style.display = 'none';
                 mostrarToast("¡Afiliado Creado!", "Se ha guardado en el servidor principal.");
 
             } catch(error) {
-                clientes.pop(); // Revertir si falla
                 console.error(error);
-                mostrarToast("❌ Error", "Falló la sincronización. Inténtalo de nuevo.");
+                mostrarToast("❌ Error", "Falló el guardado. Inténtalo de nuevo.");
             } finally {
                 btnSubmit.innerHTML = originalText;
                 btnSubmit.disabled = false;

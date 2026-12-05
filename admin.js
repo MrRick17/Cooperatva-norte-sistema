@@ -12,8 +12,8 @@ if (!firebase.apps.length) {
 }
 const db = firebase.firestore();
 
-db.enablePersistence().catch((err) => {
-    console.warn("Persistencia offline inactiva o con errores.");
+db.enablePersistence({ synchronizeTabs: true }).catch((err) => {
+    console.warn("Persistencia offline:", err.code);
 });
 
 const formatoMoneda = (monto) => {
@@ -51,20 +51,112 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     });
 
-    let clientes = [];
-    let ingresosTotalesUSD = 0;
-    let historialPagos = [];
-    
-    // NUEVO: Diccionario para guardar el saldo inicial de CADA mes
-    let saldosInicialesBs = {}; 
-    let historialDepositos = [];
-    // NUEVO: colectas ingresadas manualmente
-    let historialColectas = [];
-
-    // Datos de Caja y Colecta viven en su propio documento (cooperativa/finanzas)
-    // para que ninguna otra pantalla (ej. Secretaría) pueda sobrescribirlos.
+    // Referencias a las colecciones independientes
+    const refDirectorio = db.collection("cooperativa").doc("directorio");
+    const colAfiliados = refDirectorio.collection("afiliados");
+    const colPagos = refDirectorio.collection("pagos");
     const refFinanzas = db.collection("cooperativa").doc("finanzas");
 
+    let clientes = [];
+    let pagosAprobados = [];
+    let pagosEnRevision = [];
+    
+    let saldosInicialesBs = {}; 
+    let historialDepositos = [];
+    let historialColectas = [];
+
+    // =========================================================
+    // MIGRACIÓN AUTOMÁTICA (De documento único a subcolecciones)
+    // =========================================================
+    async function verificarYMigrarDatosAntiguos() {
+        try {
+            const docSnap = await refDirectorio.get();
+            if (!docSnap.exists) return;
+
+            const data = docSnap.data();
+            // Si ya fue migrado o no hay arreglos viejos, no hace nada
+            if (data.migradoV2 === true) return;
+
+            const viejosClientes = data.listaAfiliados || [];
+            const viejosPagos = data.historialPagos || [];
+
+            if (viejosClientes.length === 0 && viejosPagos.length === 0) {
+                await refDirectorio.set({ migradoV2: true }, { merge: true });
+                return;
+            }
+
+            const batch = db.batch();
+
+            // 1. Migrar afiliados y extraer los que estaban en revisión
+            viejosClientes.forEach(c => {
+                const clienteLimpio = { ...c };
+                
+                if (c.estado === 'revision' && c.montoPendiente > 0) {
+                    const idPagoRev = Date.now() + Math.floor(Math.random() * 10000);
+                    const meses = parseInt(c.mesesReportados || 1);
+                    const monto = parseFloat(c.montoPendiente || 0);
+                    const tieneFunerario = c.tieneFunerario !== false;
+                    const montoFunerario = (c.numeroAsociado == '1974') ? 10 : 5;
+                    const funerarioUSD = tieneFunerario ? (montoFunerario * meses) : 0;
+                    const adminUSD = 2 * meses;
+                    const proteccionUSD = (c.tieneCremacion ? 7 : 2) * meses;
+                    const ahorrosUSD = Math.max(0, monto - funerarioUSD - adminUSD - proteccionUSD);
+
+                    const pagoRevRef = colPagos.doc(String(idPagoRev));
+                    batch.set(pagoRevRef, {
+                        idPago: idPagoRev,
+                        clienteId: c.id,
+                        clienteNombre: c.nombre || '',
+                        cedula: c.cedula || '',
+                        numeroAsociado: c.numeroAsociado || '',
+                        tieneFunerario: tieneFunerario,
+                        tieneCremacion: c.tieneCremacion === true,
+                        numeroFactura: c.numeroFactura || 'S/N',
+                        fechaPagoReporte: c.fechaPagoReporte || c.fechaPagoReal || new Date().toISOString().split('T')[0],
+                        fechaPagoReal: c.fechaPagoReal || c.fechaPagoReporte || new Date().toISOString().split('T')[0],
+                        meses: meses,
+                        metodo: c.metodoPagoReporte || 'efectivo',
+                        referencia: c.referenciaReporte || 'N/A',
+                        montoTotalUSD: monto,
+                        funerarioUSD: funerarioUSD,
+                        adminUSD: adminUSD,
+                        proteccionUSD: proteccionUSD,
+                        ahorrosUSD: ahorrosUSD,
+                        tasaManual: parseFloat(c.tasaReporte || 1),
+                        estado: 'revision'
+                    });
+
+                    clienteLimpio.estado = 'aldia';
+                    clienteLimpio.montoPendiente = 0;
+                }
+
+                const afRef = colAfiliados.doc(String(c.id));
+                batch.set(afRef, clienteLimpio);
+            });
+
+            // 2. Migrar historial de pagos ya aprobados
+            viejosPagos.forEach(p => {
+                const pId = p.idPago || (Date.now() + Math.floor(Math.random() * 10000));
+                const pagoRef = colPagos.doc(String(pId));
+                batch.set(pagoRef, {
+                    ...p,
+                    idPago: pId,
+                    estado: 'aprobado'
+                });
+            });
+
+            // Marcar como migrado sin borrar los datos originales como respaldo
+            batch.set(refDirectorio, { migradoV2: true }, { merge: true });
+            await batch.commit();
+            mostrarToast("Sistema Actualizado", "Tus datos anteriores se migraron de forma segura.");
+        } catch (err) {
+            console.error("Error durante la migración:", err);
+        }
+    }
+
+    // =========================================================
+    // ESCUCHAS EN TIEMPO REAL
+    // =========================================================
     function escucharFinanzasEnTiempoReal() {
         refFinanzas.onSnapshot(async (docSnap) => {
             if (docSnap.exists) {
@@ -74,9 +166,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 historialColectas = data.historialColectas || [];
                 actualizarPantalla();
             } else {
-                // Primera vez: migrar lo que hubiera en el documento anterior (si existe)
                 try {
-                    const viejo = await db.collection("cooperativa").doc("directorio").get();
+                    const viejo = await refDirectorio.get();
                     const d = viejo.exists ? viejo.data() : {};
                     let saldos = d.saldosInicialesBs || {};
                     if (d.efectivoAnteriorBs !== undefined && Object.keys(saldos).length === 0) {
@@ -93,14 +184,10 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }, (error) => {
             console.error("Error Firestore (finanzas):", error);
-            mostrarToast("❌ Error de red", "No se pudo sincronizar Caja y Colecta.");
         });
     }
 
     async function guardarFinanzas() {
-        if (!navigator.onLine) {
-            throw new Error("No hay conexión a internet.");
-        }
         await refFinanzas.set({
             saldosInicialesBs: saldosInicialesBs,
             historialDepositos: historialDepositos,
@@ -109,64 +196,69 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function escucharNubeEnTiempoReal() {
-        db.collection("cooperativa").doc("directorio").onSnapshot((docSnap) => {
-            if (docSnap.exists) {
-                const data = docSnap.data();
-                clientes = data.listaAfiliados || [];
-                ingresosTotalesUSD = data.ingresosUSD || 0;
-                historialPagos = data.historialPagos || [];
-                
-                actualizarPantalla();
+        let afiliadosCargados = false;
+        let pagosCargados = false;
 
-                // OCULTAR LA PANTALLA DE CARGA GLOBAL AL TERMINAR DE LEER
+        const ocultarLoaderSiListo = () => {
+            if (afiliadosCargados && pagosCargados) {
                 const loader = document.getElementById('global-loader');
                 if (loader) loader.classList.add('oculto');
-            } else {
-                db.collection("cooperativa").doc("directorio").set({
-                    listaAfiliados: [], ingresosUSD: 0, historialPagos: []
-                });
             }
-        }, (error) => {
-            console.error("Error Firestore:", error);
-            mostrarToast("❌ Error de red", "No se pudo sincronizar la base de datos.");
-        });
-    }
+        };
 
-    async function guardarNube() {
-        if (!navigator.onLine) {
-            throw new Error("No hay conexión a internet.");
-        }
-        await db.collection("cooperativa").doc("directorio").set({
-            listaAfiliados: clientes,
-            ingresosUSD: ingresosTotalesUSD,
-            historialPagos: historialPagos
-        }, { merge: true });
+        // Escuchar colección de Afiliados
+        colAfiliados.onSnapshot((snapshot) => {
+            clientes = snapshot.docs.map(doc => doc.data());
+            afiliadosCargados = true;
+            actualizarPantalla();
+            ocultarLoaderSiListo();
+        }, (error) => {
+            console.error("Error leyendo afiliados:", error);
+            mostrarToast("❌ Error", "No se pudieron cargar los afiliados.");
+        });
+
+        // Escuchar colección de Pagos (separando revisión y aprobados)
+        colPagos.onSnapshot((snapshot) => {
+            const todosLosPagos = snapshot.docs.map(doc => doc.data());
+            pagosEnRevision = todosLosPagos.filter(p => p.estado === 'revision');
+            pagosAprobados = todosLosPagos.filter(p => p.estado !== 'revision');
+            pagosCargados = true;
+            actualizarPantalla();
+            ocultarLoaderSiListo();
+        }, (error) => {
+            console.error("Error leyendo pagos:", error);
+            mostrarToast("❌ Error", "No se pudieron cargar los pagos.");
+        });
     }
 
     const actualizarPantalla = () => {
         const hoy = new Date();
         const inicioDeMesActual = new Date(hoy.getFullYear(), hoy.getMonth(), 1).getTime();
-        let requiereGuardar = false;
 
+        // Actualizar visualmente estado al día / atrasado y sincronizar solo si cambió
         clientes.forEach(c => {
-            if (c.estado !== 'revision') {
-                if (c.fechaVencimiento < inicioDeMesActual) {
-                    if (c.estado !== 'atrasado') { c.estado = 'atrasado'; requiereGuardar = true; }
-                } else {
-                    if (c.estado !== 'aldia') { c.estado = 'aldia'; requiereGuardar = true; }
+            const tienePagoEnRevision = pagosEnRevision.some(p => p.clienteId == c.id || p.cedula === c.cedula);
+            if (tienePagoEnRevision) {
+                c.estadoVisual = 'revision';
+            } else if (c.fechaVencimiento < inicioDeMesActual) {
+                c.estadoVisual = 'atrasado';
+                if (c.estado !== 'atrasado') {
+                    c.estado = 'atrasado';
+                    colAfiliados.doc(String(c.id)).update({ estado: 'atrasado' }).catch(() => {});
+                }
+            } else {
+                c.estadoVisual = 'aldia';
+                if (c.estado !== 'aldia') {
+                    c.estado = 'aldia';
+                    colAfiliados.doc(String(c.id)).update({ estado: 'aldia' }).catch(() => {});
                 }
             }
         });
 
-        if (requiereGuardar && navigator.onLine) {
-            guardarNube().catch(e => console.log("Ignorando actualización de estados local."));
-        }
-
-        const enRevision = clientes.filter(c => c.estado === 'revision');
         const hoyMes = new Date().toISOString().slice(0, 7); 
         let ingresosTotalesBsMesActual = 0;
 
-        historialPagos.forEach(p => {
+        pagosAprobados.forEach(p => {
             const fechaPago = p.fechaPagoReal || p.fechaPagoReporte;
             if (fechaPago && fechaPago.startsWith(hoyMes)) {
                 ingresosTotalesBsMesActual += (p.montoTotalUSD * (p.tasaManual || 1));
@@ -176,10 +268,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const kpiIngresos = document.getElementById('kpi-ingresos');
         if (kpiIngresos) kpiIngresos.innerHTML = `<div style="font-size: 1.8rem; font-weight: 800; color: #1F2937;">${formatoMoneda(ingresosTotalesBsMesActual)} Bs</div>`;
 
-        if (document.getElementById('kpi-revisiones')) document.getElementById('kpi-revisiones').textContent = enRevision.length;
+        if (document.getElementById('kpi-revisiones')) document.getElementById('kpi-revisiones').textContent = pagosEnRevision.length;
         if (document.getElementById('kpi-afiliados')) document.getElementById('kpi-afiliados').textContent = clientes.length;
 
-        renderizarRevisiones(enRevision);
+        renderizarRevisiones(pagosEnRevision);
         const buscadorAdmin = document.getElementById('buscador-admin-clientes');
         renderizarDirectorio(buscadorAdmin ? buscadorAdmin.value : '');
         renderizarContabilidad();
@@ -187,58 +279,66 @@ document.addEventListener('DOMContentLoaded', () => {
         renderizarColecta();
     };
 
-    const renderizarRevisiones = (lista) => {
+    // =========================================================
+    // VISTA: PAGOS EN REVISIÓN
+    // =========================================================
+    const renderizarRevisiones = (listaPagos) => {
         const grid = document.getElementById('grid-admin-revisiones');
         if(!grid) return;
         grid.innerHTML = '';
         
-        if(lista.length === 0) {
+        if(listaPagos.length === 0) {
             grid.innerHTML = '<p style="color:#6B7280; grid-column:1/-1;">No hay pagos pendientes por revisar.</p>';
             return;
         }
 
-        const listaOrdenada = [...lista].sort((a, b) => (parseInt(a.numeroFactura) || 0) - (parseInt(b.numeroFactura) || 0));
+        const listaOrdenada = [...listaPagos].sort((a, b) => (parseInt(a.numeroFactura) || 0) - (parseInt(b.numeroFactura) || 0));
 
-        listaOrdenada.forEach(c => {
-            const metodoTexto = c.metodoPagoReporte === 'pago_movil' ? 'Pago Móvil' : (c.metodoPagoReporte === 'transferencia' ? 'Transferencia' : 'Efectivo');
+        listaOrdenada.forEach(p => {
+            const metodoTexto = p.metodo === 'pago_movil' ? 'Pago Móvil' : (p.metodo === 'transferencia' ? 'Transferencia' : 'Efectivo');
             grid.innerHTML += `
                 <div class="cliente-card card-revision">
-                    <h3 style="margin:0; font-size:1.1rem;">${c.nombre}</h3>
-                    <p style="margin:4px 0; font-size:0.85rem; color:#4B5563;">C.I: ${c.cedula} | Monto: <strong style="color:#006412;">$${formatoMoneda(c.montoPendiente)}</strong></p>
-                    <p style="margin:2px 0; font-size:0.8rem; color:#6B7280;"><i class="fa-solid fa-calendar-check"></i> Pago Realizado: <strong>${c.fechaPagoReal || 'N/A'}</strong></p>
-                    <p style="margin:2px 0; font-size:0.8rem; color:#6B7280;"><i class="fa-solid fa-receipt"></i> ${metodoTexto}: <strong>${c.referenciaReporte || 'N/A'}</strong></p>
-                    <p style="margin:2px 0; font-size:0.8rem; color:#1F2937;"><i class="fa-solid fa-file-invoice"></i> Factura: <strong>#${c.numeroFactura || 'S/N'}</strong></p>
+                    <h3 style="margin:0; font-size:1.1rem;">${p.clienteNombre}</h3>
+                    <p style="margin:4px 0; font-size:0.85rem; color:#4B5563;">C.I: ${p.cedula} | Monto: <strong style="color:#006412;">$${formatoMoneda(p.montoTotalUSD)}</strong></p>
+                    <p style="margin:2px 0; font-size:0.8rem; color:#6B7280;"><i class="fa-solid fa-calendar-check"></i> Pago Realizado: <strong>${p.fechaPagoReal || 'N/A'}</strong></p>
+                    <p style="margin:2px 0; font-size:0.8rem; color:#6B7280;"><i class="fa-solid fa-receipt"></i> ${metodoTexto}: <strong>${p.referencia || 'N/A'}</strong></p>
+                    <p style="margin:2px 0; font-size:0.8rem; color:#1F2937;"><i class="fa-solid fa-file-invoice"></i> Factura: <strong>#${p.numeroFactura || 'S/N'}</strong></p>
                     <div style="display:flex; gap:8px; margin-top:10px;">
-                        <button class="btn-accion-cliente" onclick="verDetallesPago(${c.id})" style="background:#3B82F6; color:white; border:none; flex:1;"><i class="fa-solid fa-eye"></i> Detalles</button>
-                        <button id="btn-aprobar-${c.id}" class="btn-accion-cliente" onclick="aprobarPago(${c.id}, this)" style="background:#006412; color:white; border:none; flex:1;"><i class="fa-solid fa-check"></i> Aprobar</button>
+                        <button class="btn-accion-cliente" onclick="verDetallesPago(${p.idPago})" style="background:#3B82F6; color:white; border:none; flex:1;"><i class="fa-solid fa-eye"></i> Detalles</button>
+                        <button id="btn-aprobar-${p.idPago}" class="btn-accion-cliente" onclick="aprobarPago(${p.idPago}, this)" style="background:#006412; color:white; border:none; flex:1;"><i class="fa-solid fa-check"></i> Aprobar</button>
+                        <button onclick="rechazarPagoRevision(${p.idPago})" style="background:#EF4444; color:white; border:none; padding: 0 12px; border-radius: 10px; cursor:pointer;" title="Eliminar reporte"><i class="fa-solid fa-trash"></i></button>
                     </div>
                 </div>
             `;
         });
     };
 
-    window.verDetallesPago = (id) => {
-        const c = clientes.find(item => item.id === id);
-        if (!c) return;
+    window.verDetallesPago = (idPago) => {
+        const p = pagosEnRevision.find(item => item.idPago === idPago);
+        if (!p) return;
 
-        const meses = c.mesesReportados || 1;
-        const total = c.montoPendiente || 0;
-        const tasa = c.tasaReporte || 0;
-        const tieneFunerario = c.tieneFunerario !== false; 
-        const montoFunerario = (c.numeroAsociado == '1974') ? 10 : 5;
+        const meses = p.meses || 1;
+        const total = p.montoTotalUSD || 0;
+        const tasa = p.tasaManual || 0;
+        const cliente = clientes.find(c => c.id == p.clienteId || c.cedula === p.cedula);
+        const tieneFunerario = cliente ? (cliente.tieneFunerario !== false) : (p.tieneFunerario !== false);
+        const tieneCremacion = cliente ? (cliente.tieneCremacion === true) : (p.tieneCremacion === true);
+        const numAsociado = cliente ? cliente.numeroAsociado : p.numeroAsociado;
+        const montoFunerario = (numAsociado == '1974') ? 10 : 5;
+
         const funerarioUSD = tieneFunerario ? (montoFunerario * meses) : 0;
         const adminUSD = 2 * meses;
-        const proteccionUSD = (c.tieneCremacion ? 7 : 2) * meses;
+        const proteccionUSD = (tieneCremacion ? 7 : 2) * meses;
         const ahorrosUSD = Math.max(0, total - funerarioUSD - adminUSD - proteccionUSD);
         
         const html = `
-            <p><strong>Cliente:</strong> ${c.nombre}</p>
-            <p><strong>Fecha del Pago:</strong> ${c.fechaPagoReal || 'N/A'}</p>
-            <p><strong>N° Factura:</strong> ${c.numeroFactura || 'N/A'}</p>
+            <p><strong>Cliente:</strong> ${p.clienteNombre}</p>
+            <p><strong>Fecha del Pago:</strong> ${p.fechaPagoReal || 'N/A'}</p>
+            <p><strong>N° Factura:</strong> ${p.numeroFactura || 'N/A'}</p>
             <p><strong>Meses Pagados:</strong> ${meses}</p>
             <p><strong>Tasa Usada (Manual):</strong> ${formatoMoneda(tasa)} Bs/$</p>
             <p><strong>Aporte Funerario ($${formatoMoneda(montoFunerario)}):</strong> ${tieneFunerario ? 'Sí' : 'No'}</p>
-            <p><strong>Incluye Cremación ($7,00):</strong> ${c.tieneCremacion ? 'Sí' : 'No'}</p>
+            <p><strong>Incluye Cremación ($7,00):</strong> ${tieneCremacion ? 'Sí' : 'No'}</p>
             <hr style="margin: 10px 0; border: 0; border-top: 1px solid #E5E7EB;">
             <p style="color:#3B82F6;"><strong>Aporte Funerario:</strong> ${formatoMoneda(funerarioUSD * tasa)} Bs</p>
             <p style="color:#F59E0B;"><strong>Aporte Admin:</strong> ${formatoMoneda(adminUSD * tasa)} Bs</p>
@@ -256,78 +356,84 @@ document.addEventListener('DOMContentLoaded', () => {
         document.getElementById('modal-detalles-pago').style.display = 'none';
     });
 
-    window.aprobarPago = async (id, botonElemento) => {
-        const index = clientes.findIndex(c => c.id === id);
-        if(index > -1) {
-            
-            if (!navigator.onLine) {
-                mostrarToast("⚠️ Sin Conexión", "Estás offline. Conéctate para aprobar el pago.");
-                return;
+    window.aprobarPago = async (idPago, botonElemento) => {
+        const pago = pagosEnRevision.find(p => p.idPago === idPago);
+        if (!pago) return;
+
+        const textoOriginal = botonElemento.innerHTML;
+        botonElemento.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Guardando...';
+        botonElemento.disabled = true;
+
+        try {
+            const cliente = clientes.find(c => c.id == pago.clienteId || c.cedula === pago.cedula);
+            const montoReportado = parseFloat(pago.montoTotalUSD || 0);
+            const meses = parseInt(pago.meses || 1);
+            const tieneFunerario = cliente ? (cliente.tieneFunerario !== false) : (pago.tieneFunerario !== false);
+            const tieneCremacion = cliente ? (cliente.tieneCremacion === true) : (pago.tieneCremacion === true);
+            const numAsociado = cliente ? cliente.numeroAsociado : pago.numeroAsociado;
+            const montoFunerario = (numAsociado == '1974') ? 10 : 5;
+
+            const funerarioUSD = tieneFunerario ? (montoFunerario * meses) : 0;
+            const adminUSD = 2 * meses;
+            const proteccionUSD = (tieneCremacion ? 7 : 2) * meses;
+            const ahorrosUSD = Math.max(0, montoReportado - funerarioUSD - adminUSD - proteccionUSD);
+
+            const batch = db.batch();
+
+            // 1. Actualizar documento del pago a 'aprobado'
+            const pagoRef = colPagos.doc(String(idPago));
+            batch.update(pagoRef, {
+                estado: 'aprobado',
+                funerarioUSD: funerarioUSD,
+                adminUSD: adminUSD,
+                proteccionUSD: proteccionUSD,
+                ahorrosUSD: ahorrosUSD
+            });
+
+            // 2. Actualizar vencimiento del afiliado si existe
+            if (cliente) {
+                const baseTime = cliente.fechaVencimiento || Date.now();
+                const nuevoVencimiento = baseTime + (meses * 28 * 24 * 60 * 60 * 1000);
+                const afRef = colAfiliados.doc(String(cliente.id));
+                batch.update(afRef, {
+                    estado: 'aldia',
+                    montoPendiente: 0,
+                    montoAprobadoHistorial: (cliente.montoAprobadoHistorial || 0) + montoReportado,
+                    fechaVencimiento: nuevoVencimiento
+                });
             }
 
-            const textoOriginal = botonElemento.innerHTML;
-            botonElemento.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Guardando...';
-            botonElemento.disabled = true;
+            await batch.commit();
+            mostrarToast("¡Pago Aprobado!", "Contabilidad actualizada en la nube.");
+        } catch (error) {
+            console.error(error);
+            mostrarToast("❌ Error", "No se pudo aprobar el pago.");
+            botonElemento.innerHTML = textoOriginal;
+            botonElemento.disabled = false;
+        }
+    };
 
+    window.rechazarPagoRevision = async (idPago) => {
+        if (confirm("¿Seguro de que deseas eliminar este reporte en revisión?")) {
             try {
-                const c = clientes[index];
-                const montoReportado = parseFloat(c.montoPendiente || 0);
-                const meses = parseInt(c.mesesReportados || 1);
-                const tasa = c.tasaReporte || 0;
-                const tieneFunerario = c.tieneFunerario !== false;
-                const montoFunerario = (c.numeroAsociado == '1974') ? 10 : 5;
-                
-                const funerarioUSD = tieneFunerario ? (montoFunerario * meses) : 0;
-                const adminUSD = 2 * meses;
-                const proteccionUSD = (c.tieneCremacion ? 7 : 2) * meses;
-                const ahorrosUSD = Math.max(0, montoReportado - funerarioUSD - adminUSD - proteccionUSD);
-
-                ingresosTotalesUSD += montoReportado;
-                c.montoAprobadoHistorial = (c.montoAprobadoHistorial || 0) + montoReportado;
-                c.estado = 'aldia';
-                c.montoPendiente = 0;
-                let baseTime = c.fechaVencimiento || Date.now();
-                c.fechaVencimiento = baseTime + (meses * 28 * 24 * 60 * 60 * 1000);
-
-                const nuevoPago = {
-                    idPago: Date.now(),
-                    clienteNombre: c.nombre,
-                    cedula: c.cedula,
-                    numeroFactura: c.numeroFactura || 'S/N',
-                    fechaPagoReporte: c.fechaPagoReal || c.fechaPagoReporte || new Date().toISOString().split('T')[0],
-                    fechaPagoReal: c.fechaPagoReal || c.fechaPagoReporte || new Date().toISOString().split('T')[0],
-                    meses: meses,
-                    metodo: c.metodoPagoReporte || 'efectivo',
-                    referencia: c.referenciaReporte || 'N/A',
-                    montoTotalUSD: montoReportado,
-                    funerarioUSD: funerarioUSD,
-                    adminUSD: adminUSD,
-                    proteccionUSD: proteccionUSD,
-                    ahorrosUSD: ahorrosUSD,
-                    tasaManual: tasa
-                };
-                historialPagos.push(nuevoPago);
-
-                await guardarNube();
-                mostrarToast("¡Pago Aprobado!", "Contabilidad actualizada en la nube.");
-
-            } catch(error) {
-                historialPagos.pop();
+                await colPagos.doc(String(idPago)).delete();
+                mostrarToast("Reporte Eliminado", "El pago en revisión fue descartado.");
+            } catch (error) {
                 console.error(error);
-                mostrarToast("❌ Error crítico", "No se guardó el pago. Verifica tu red.");
-                botonElemento.innerHTML = textoOriginal;
-                botonElemento.disabled = false;
+                mostrarToast("❌ Error", "No se pudo eliminar el reporte.");
             }
         }
     };
 
-    // FUNCIONES AUXILIARES PARA EXTRAER MESES
+    // =========================================================
+    // FUNCIONES AUXILIARES PARA MESES
+    // =========================================================
     const obtenerMesesDisponibles = () => {
         const mesesSet = new Set();
         const hoyMes = new Date().toISOString().slice(0, 7);
         mesesSet.add(hoyMes);
 
-        historialPagos.forEach(p => {
+        pagosAprobados.forEach(p => {
             if (p.fechaPagoReal) mesesSet.add(p.fechaPagoReal.slice(0, 7));
         });
         historialDepositos.forEach(d => {
@@ -360,14 +466,16 @@ document.addEventListener('DOMContentLoaded', () => {
         return selectElement.value || new Date().toISOString().slice(0, 7);
     };
 
-
+    // =========================================================
+    // VISTA: CONTABILIDAD MENSUAL
+    // =========================================================
     const renderizarContabilidad = () => {
         const tabla = document.getElementById('tabla-historial-contabilidad');
         if (!tabla) return;
         
         const mesSeleccionado = poblarSelectMes('filtro-mes-contabilidad');
 
-        const pagosFiltrados = historialPagos.filter(p => {
+        const pagosFiltrados = pagosAprobados.filter(p => {
             const f = p.fechaPagoReal || p.fechaPagoReporte;
             return f && f.startsWith(mesSeleccionado);
         });
@@ -380,7 +488,7 @@ document.addEventListener('DOMContentLoaded', () => {
         tabla.innerHTML = '';
 
         if (pagosFiltrados.length === 0) {
-            tabla.innerHTML = `<tr><td colspan=\"9\" style=\"text-align:center; padding:15px; color:#6B7280;\">No hay pagos registrados en este mes.</td></tr>`;
+            tabla.innerHTML = `<tr><td colspan="9" style="text-align:center; padding:15px; color:#6B7280;">No hay pagos registrados en este mes.</td></tr>`;
         } else {
             pagosFiltrados.forEach(p => {
                 const tasa = p.tasaManual || 1; 
@@ -432,35 +540,30 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.getElementById('filtro-mes-contabilidad')?.addEventListener('change', renderizarContabilidad);
 
-    // ==========================================
-    // NUEVA LÓGICA DE CAJA Y BANCOS
-    // ==========================================
+    // =========================================================
+    // VISTA: CAJA Y BANCOS
+    // =========================================================
     const renderizarCajaYBancos = () => {
         const vistaCaja = document.getElementById('vista-caja');
         if (!vistaCaja || vistaCaja.style.display === 'none') return;
 
         const mesSeleccionado = poblarSelectMes('filtro-mes-caja');
-        
-        // 1. Saldo Inicial de ese mes específico
         const saldoInicial = saldosInicialesBs[mesSeleccionado] || 0;
 
-        // 2. Ingresos exclusivamente en EFECTIVO
         let totalEfectivoIngresado = 0;
-        historialPagos.forEach(p => {
+        pagosAprobados.forEach(p => {
             const f = p.fechaPagoReal || p.fechaPagoReporte;
             if (f && f.startsWith(mesSeleccionado) && p.metodo === 'efectivo') {
                 totalEfectivoIngresado += (p.montoTotalUSD * (p.tasaManual || 1));
             }
         });
 
-        // 3. Depósitos realizados este mes
         let totalDepositado = 0;
         const depositosDelMes = historialDepositos.filter(d => d.fecha && d.fecha.startsWith(mesSeleccionado));
         depositosDelMes.forEach(dep => {
             totalDepositado += parseFloat(dep.monto);
         });
 
-        // 4. Fórmula Matemática: Efectivo Pendiente
         const efectivoPendiente = saldoInicial + totalEfectivoIngresado - totalDepositado;
 
         document.getElementById('kpi-caja-anterior').textContent = `${formatoMoneda(saldoInicial)} Bs`;
@@ -468,7 +571,6 @@ document.addEventListener('DOMContentLoaded', () => {
         document.getElementById('kpi-caja-depositos').textContent = `${formatoMoneda(totalDepositado)} Bs`;
         document.getElementById('kpi-caja-pendiente').textContent = `${formatoMoneda(efectivoPendiente)} Bs`;
 
-        // Renderizar Tabla de Depósitos
         const tablaDepositos = document.getElementById('tabla-historial-depositos');
         tablaDepositos.innerHTML = '';
         const depositosOrdenados = [...depositosDelMes].sort((a, b) => b.id - a.id);
@@ -508,8 +610,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.getElementById('form-saldo-anterior')?.addEventListener('submit', async (e) => {
         e.preventDefault();
-        if (!navigator.onLine) return mostrarToast("⚠️ Sin Conexión", "No tienes internet para actualizar.");
-        
         const btnSubmit = e.target.querySelector('button[type="submit"]');
         const originalText = btnSubmit.innerHTML;
         btnSubmit.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Guardando...';
@@ -526,7 +626,7 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (error) {
             if (saldoBackup !== undefined) saldosInicialesBs[mesSeleccionado] = saldoBackup;
             else delete saldosInicialesBs[mesSeleccionado];
-            mostrarToast("❌ Error", "No se pudo conectar a la nube.");
+            mostrarToast("❌ Error", "No se pudo guardar el saldo.");
         } finally {
             btnSubmit.innerHTML = originalText;
             btnSubmit.disabled = false;
@@ -542,8 +642,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.getElementById('form-deposito')?.addEventListener('submit', async (e) => {
         e.preventDefault();
-        if (!navigator.onLine) return mostrarToast("⚠️ Error", "Requieres internet para depósitos.");
-        
         const btnSubmit = e.target.querySelector('button[type="submit"]');
         const originalText = btnSubmit.innerHTML;
         btnSubmit.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Guardando...';
@@ -569,7 +667,6 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     window.eliminarDeposito = async (id) => {
-        if (!navigator.onLine) return mostrarToast("⚠ Error", "Sin conexión. No se borrará.");
         if (confirm("¿Estás seguro de que deseas eliminar este depósito? El efectivo en caja se recalculará.")) {
             const historialBackup = [...historialDepositos];
             try {
@@ -583,9 +680,9 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
-    // ==========================================
-    // LÓGICA DE COLECTA
-    // ==========================================
+    // =========================================================
+    // VISTA: COLECTA
+    // =========================================================
     const renderizarColecta = () => {
         const vistaColecta = document.getElementById('vista-colecta');
         if (!vistaColecta || vistaColecta.style.display === 'none') return;
@@ -594,9 +691,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const colectasDelMes = historialColectas.filter(c => c.fecha && c.fecha.startsWith(mesSeleccionado));
         const totalColecta = colectasDelMes.reduce((acc, c) => acc + (parseFloat(c.monto) || 0), 0);
 
-        // Transferencias del mes (solo lectura, tal como se ven en Contabilidad)
         let totalTransferencias = 0;
-        historialPagos.forEach(p => {
+        pagosAprobados.forEach(p => {
             const f = p.fechaPagoReal || p.fechaPagoReporte;
             if (f && f.startsWith(mesSeleccionado) && p.metodo === 'transferencia') {
                 totalTransferencias += (p.montoTotalUSD * (p.tasaManual || 1));
@@ -640,8 +736,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.getElementById('form-colecta')?.addEventListener('submit', async (e) => {
         e.preventDefault();
-        if (!navigator.onLine) return mostrarToast("⚠️ Sin Conexión", "Requieres internet para registrar la colecta.");
-
         const monto = parseFloat(document.getElementById('colecta-monto').value) || 0;
         if (monto <= 0) return mostrarToast("Error", "Ingresa un monto mayor a 0.");
 
@@ -670,7 +764,6 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     window.eliminarColecta = async (id) => {
-        if (!navigator.onLine) return mostrarToast("⚠ Error", "Sin conexión. No se borrará.");
         if (confirm("¿Estás seguro de que deseas eliminar esta colecta? El total combinado se recalculará.")) {
             const colectasBackup = [...historialColectas];
             try {
@@ -684,6 +777,9 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
+    // =========================================================
+    // VISTA: DIRECTORIO DE AFILIADOS
+    // =========================================================
     const renderizarDirectorio = (filtro = '') => {
         const grid = document.getElementById('grid-admin-clientes');
         if(!grid) return;
@@ -700,11 +796,12 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         filtrados.forEach(c => {
-            let estadoTexto = c.estado === 'aldia' ? 'Al Día' : (c.estado === 'revision' ? 'En Revisión' : 'Atrasado');
-            let badgeClass = c.estado === 'aldia' ? 'badge-aldia' : (c.estado === 'revision' ? 'badge-revision' : 'badge-vencida');
+            const est = c.estadoVisual || c.estado;
+            let estadoTexto = est === 'aldia' ? 'Al Día' : (est === 'revision' ? 'En Revisión' : 'Atrasado');
+            let badgeClass = est === 'aldia' ? 'badge-aldia' : (est === 'revision' ? 'badge-revision' : 'badge-vencida');
 
             grid.innerHTML += `
-                <div class="cliente-card ${c.estado === 'atrasado' ? 'card-alerta' : (c.estado === 'revision' ? 'card-revision' : 'card-ok')}">
+                <div class="cliente-card ${est === 'atrasado' ? 'card-alerta' : (est === 'revision' ? 'card-revision' : 'card-ok')}">
                     <div style="display:flex; justify-content:space-between; align-items:flex-start;">
                         <div>
                             <h3 style="margin:0; font-size:1.1rem; color:#1F2937;">${c.nombre}</h3>
@@ -741,21 +838,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.getElementById('btn-confirmar-eliminar')?.addEventListener('click', async (e) => {
         if(clienteEliminarId) {
-            if (!navigator.onLine) return mostrarToast("⚠️ Error", "Sin conexión. No se puede borrar.");
-            
             const btnSubmit = e.target;
             const originalText = btnSubmit.innerHTML;
             btnSubmit.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
             btnSubmit.disabled = true;
             
-            const clientesBackup = [...clientes];
             try {
-                clientes = clientes.filter(c => c.id !== clienteEliminarId);
-                await guardarNube();
+                await colAfiliados.doc(String(clienteEliminarId)).delete();
                 if(modalEliminar) modalEliminar.style.display = 'none';
                 mostrarToast("Afiliado Eliminado", "El registro ha sido borrado.");
             } catch(error) {
-                clientes = clientesBackup;
+                console.error(error);
                 mostrarToast("Error", "No se pudo borrar el registro.");
             } finally {
                 btnSubmit.innerHTML = originalText;
@@ -804,14 +897,10 @@ document.addEventListener('DOMContentLoaded', () => {
     if(formCliente) {
         formCliente.addEventListener('submit', async (e) => {
             e.preventDefault();
-            if (!navigator.onLine) return mostrarToast("⚠️ Sin Conexión", "Requieres internet para guardar clientes.");
-            
             const btnSubmit = e.target.querySelector('button[type="submit"]');
             const originalText = btnSubmit.innerHTML;
             btnSubmit.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Guardando...';
             btnSubmit.disabled = true;
-
-            const clientesBackup = JSON.parse(JSON.stringify(clientes));
 
             try {
                 const fechaInput = document.getElementById('cli-vence').value;
@@ -819,20 +908,20 @@ document.addEventListener('DOMContentLoaded', () => {
                 const editId = document.getElementById('cli-id-editar').value;
 
                 if (editId) {
-                    const idx = clientes.findIndex(c => c.id == editId);
-                    if (idx > -1) {
-                        clientes[idx].nombre = document.getElementById('cli-nombre').value.trim();
-                        clientes[idx].cedula = document.getElementById('cli-cedula').value.trim();
-                        clientes[idx].numeroAsociado = document.getElementById('cli-asociado').value.trim();
-                        clientes[idx].contrato = document.getElementById('cli-contrato').value.trim();
-                        clientes[idx].telefono = document.getElementById('cli-telefono').value.trim();
-                        clientes[idx].tieneFunerario = document.getElementById('cli-funerario').value === 'si';
-                        clientes[idx].tieneCremacion = document.getElementById('cli-cremacion').value === 'si';
-                        clientes[idx].fechaVencimiento = timestampVencimiento;
-                    }
+                    await colAfiliados.doc(String(editId)).update({
+                        nombre: document.getElementById('cli-nombre').value.trim(),
+                        cedula: document.getElementById('cli-cedula').value.trim(),
+                        numeroAsociado: document.getElementById('cli-asociado').value.trim(),
+                        contrato: document.getElementById('cli-contrato').value.trim(),
+                        telefono: document.getElementById('cli-telefono').value.trim(),
+                        tieneFunerario: document.getElementById('cli-funerario').value === 'si',
+                        tieneCremacion: document.getElementById('cli-cremacion').value === 'si',
+                        fechaVencimiento: timestampVencimiento
+                    });
                 } else {
-                    clientes.push({
-                        id: Date.now(),
+                    const nuevoId = Date.now();
+                    await colAfiliados.doc(String(nuevoId)).set({
+                        id: nuevoId,
                         nombre: document.getElementById('cli-nombre').value.trim(),
                         cedula: document.getElementById('cli-cedula').value.trim(),
                         numeroAsociado: document.getElementById('cli-asociado').value.trim(),
@@ -846,13 +935,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     });
                 }
 
-                await guardarNube();
                 formCliente.reset();
                 document.getElementById('cli-id-editar').value = '';
                 document.getElementById('modal-cliente').style.display = 'none';
                 mostrarToast("Afiliado Guardado", "El directorio en la nube se ha actualizado.");
             } catch (error) {
-                clientes = clientesBackup;
+                console.error(error);
                 mostrarToast("❌ Error", "No se pudo guardar la información.");
             } finally {
                 btnSubmit.innerHTML = originalText;
@@ -879,8 +967,11 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
+    // =========================================================
+    // EDITAR Y ELIMINAR PAGOS DEL HISTORIAL CONTABLE
+    // =========================================================
     window.abrirModalEditarPago = (idPago) => {
-        const pago = historialPagos.find(p => p.idPago === idPago);
+        const pago = pagosAprobados.find(p => p.idPago === idPago);
         if(!pago) return;
         const cliente = clientes.find(c => c.cedula === pago.cedula);
         const tieneFunerario = cliente ? (cliente.tieneFunerario !== false) : true;
@@ -911,14 +1002,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.getElementById('form-editar-pago')?.addEventListener('submit', async (e) => {
         e.preventDefault();
-        if (!navigator.onLine) return mostrarToast("⚠️ Sin Conexión", "Conéctate para guardar el pago.");
-        
         const btnSubmit = e.target.querySelector('button[type="submit"]');
         const originalText = btnSubmit.innerHTML;
         btnSubmit.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Guardando...';
         btnSubmit.disabled = true;
-
-        const historialBackup = JSON.parse(JSON.stringify(historialPagos));
 
         try {
             const idPago = parseInt(document.getElementById('edit-pago-id').value);
@@ -927,9 +1014,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const nuevosMeses = parseInt(document.getElementById('edit-pago-meses').value) || 1;
             const nuevaFactura = document.getElementById('edit-pago-factura').value.trim();
 
-            const pagoIndex = historialPagos.findIndex(p => p.idPago === idPago);
-            if (pagoIndex > -1) {
-                const pago = historialPagos[pagoIndex];
+            const pago = pagosAprobados.find(p => p.idPago === idPago);
+            if (pago) {
                 const cliente = clientes.find(c => c.cedula === pago.cedula);
                 const tieneFunerario = cliente ? (cliente.tieneFunerario !== false) : true;
                 const tieneCremacion = cliente ? (cliente.tieneCremacion === true) : false;
@@ -939,21 +1025,22 @@ document.addEventListener('DOMContentLoaded', () => {
                 const proteccionUSD = (tieneCremacion ? 7 : 2) * nuevosMeses;
                 const ahorrosUSD = Math.max(0, nuevoUSD - funerarioUSD - adminUSD - proteccionUSD);
 
-                historialPagos[pagoIndex].montoTotalUSD = nuevoUSD;
-                historialPagos[pagoIndex].tasaManual = nuevaTasa;
-                historialPagos[pagoIndex].meses = nuevosMeses;
-                historialPagos[pagoIndex].funerarioUSD = funerarioUSD;
-                historialPagos[pagoIndex].adminUSD = adminUSD;
-                historialPagos[pagoIndex].proteccionUSD = proteccionUSD;
-                historialPagos[pagoIndex].ahorrosUSD = ahorrosUSD;
-                historialPagos[pagoIndex].numeroFactura = nuevaFactura;
+                await colPagos.doc(String(idPago)).update({
+                    montoTotalUSD: nuevoUSD,
+                    tasaManual: nuevaTasa,
+                    meses: nuevosMeses,
+                    funerarioUSD: funerarioUSD,
+                    adminUSD: adminUSD,
+                    proteccionUSD: proteccionUSD,
+                    ahorrosUSD: ahorrosUSD,
+                    numeroFactura: nuevaFactura
+                });
 
-                await guardarNube();
                 document.getElementById('modal-editar-pago').style.display = 'none';
                 mostrarToast("Pago Actualizado", "La contabilidad se recalculó.");
             }
         } catch(error) {
-            historialPagos = historialBackup;
+            console.error(error);
             mostrarToast("❌ Error", "Falló al editar el pago.");
         } finally {
             btnSubmit.innerHTML = originalText;
@@ -962,20 +1049,20 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     window.eliminarPagoHistorial = async (idPago) => {
-        if (!navigator.onLine) return mostrarToast("⚠️ Error", "Requieres internet para eliminar pagos.");
         if (confirm("¿Seguro de que deseas eliminar este pago? Se recalculará la contabilidad.")) {
-            const historialBackup = [...historialPagos];
             try {
-                historialPagos = historialPagos.filter(p => p.idPago !== idPago);
-                await guardarNube();
+                await colPagos.doc(String(idPago)).delete();
                 mostrarToast("Pago Eliminado", "Borrado exitosamente de la nube.");
             } catch(error) {
-                historialPagos = historialBackup;
+                console.error(error);
                 mostrarToast("❌ Error", "No se pudo borrar el pago.");
             }
         }
     };
 
-    escucharFinanzasEnTiempoReal();
-    escucharNubeEnTiempoReal();
+    // Iniciar migración y luego activar escuchas en tiempo real
+    verificarYMigrarDatosAntiguos().then(() => {
+        escucharFinanzasEnTiempoReal();
+        escucharNubeEnTiempoReal();
+    });
 });
