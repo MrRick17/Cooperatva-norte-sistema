@@ -67,7 +67,7 @@
             <div class="top-section top-flex">
                 <div class="header-titulos">
                     <h1>Directorio de Afiliados</h1>
-                    <p class="subtitle">Gestión de miembros y exportación de datos</p>
+                    <p class="subtitle">Gestión de miembros, reporte de pagos y exportación de datos</p>
                 </div>
                 <div class="acciones-top" style="display: flex; gap: 10px; flex-wrap: wrap; justify-content: space-between; width: 100%;">
                     <div class="search-box" style="flex: 1; min-width: 250px;">
@@ -87,7 +87,7 @@
         <section class="vista-seccion" id="vista-revisiones" style="display: none;">
             <div class="header-titulos" style="margin-bottom: 25px;">
                 <h1>Aprobación de Pagos</h1>
-                <p class="subtitle">Verifica los detalles del pago reportado por Secretaría</p>
+                <p class="subtitle">Verifica los detalles del pago reportado</p>
             </div>
             <div class="afiliados-grid" id="grid-admin-revisiones"></div>
         </section>
@@ -232,7 +232,6 @@
             </div>
         </section>
 
-
         <!-- VISTA: COLECTA -->
         <section class="vista-seccion" id="vista-colecta" style="display: none;">
             <div class="top-section top-flex">
@@ -283,6 +282,86 @@
                 </div>
             </div>
         </section>
+
+        <!-- MODAL REPORTAR PAGO (ADMIN) -->
+        <div class="modal-overlay" id="modal-pago-admin" style="display: none; z-index: 2000;">
+            <div class="modal-box" style="max-width: 480px;">
+                <div class="modal-box__header">
+                    <h3>Reportar Pago</h3>
+                    <button class="btn-cerrar-modal" id="cerrar-modal-pago-admin">&times;</button>
+                </div>
+                <div class="modal-box__body">
+                    <p style="margin-bottom: 12px; font-size: 0.9rem; color: #4B5563;">
+                        Afiliado: <strong id="admin-pago-cliente-nombre" style="color: #1F2937;">-</strong>
+                    </p>
+                    <form id="form-pago-admin" style="display: flex; flex-direction: column; gap: 12px;">
+                        <input type="hidden" id="admin-pago-cliente-id">
+                        
+                        <div class="form-row">
+                            <div>
+                                <label style="font-size:0.8rem; font-weight:bold; display:block; margin-bottom:4px; color:#1F2937;">Fecha Emisión (Ticket)</label>
+                                <input type="date" id="admin-pago-fecha-reporte" class="input-form" required>
+                            </div>
+                            <div>
+                                <label style="font-size:0.8rem; font-weight:bold; display:block; margin-bottom:4px; color:#10B981;">Fecha Real del Pago</label>
+                                <input type="date" id="admin-pago-fecha-real" class="input-form" required>
+                            </div>
+                        </div>
+
+                        <div class="form-row">
+                            <div>
+                                <label style="font-size:0.8rem; font-weight:bold; display:block; margin-bottom:4px; color:#3B82F6;">Tasa del Día (Manual en Bs)</label>
+                                <input type="number" id="admin-pago-tasa-manual" step="any" placeholder="Ej: 41.5032" class="input-form" style="border:2px solid #3B82F6;" required>
+                            </div>
+                            <div>
+                                <label style="font-size:0.8rem; font-weight:bold; display:block; margin-bottom:4px; color:#1F2937;">N° de Factura</label>
+                                <input type="text" id="admin-pago-factura" placeholder="Ej: 00123" class="input-form" required>
+                            </div>
+                        </div>
+
+                        <div>
+                            <label style="font-size:0.8rem; font-weight:bold; display:block; margin-bottom:4px;">Meses a Pagar</label>
+                            <input type="number" id="admin-pago-meses" min="1" value="1" class="input-form" required>
+                        </div>
+
+                        <div class="form-row">
+                            <div>
+                                <label style="font-size:0.8rem; font-weight:bold; display:block; margin-bottom:4px;">Monto USD ($)</label>
+                                <input type="number" id="admin-pago-monto-usd" step="any" placeholder="0.00" class="input-form" required>
+                            </div>
+                            <div>
+                                <label style="font-size:0.8rem; font-weight:bold; display:block; margin-bottom:4px;">Monto Bs</label>
+                                <input type="number" id="admin-pago-monto-bs" step="any" placeholder="0.00" class="input-form" required>
+                            </div>
+                        </div>
+
+                        <div>
+                            <label style="font-size:0.8rem; font-weight:bold; display:block; margin-bottom:4px;">Método de Pago</label>
+                            <select id="admin-pago-metodo" class="input-form">
+                                <option value="pago_movil">Pago Móvil</option>
+                                <option value="transferencia">Transferencia Bancaria</option>
+                                <option value="efectivo">Efectivo</option>
+                            </select>
+                        </div>
+
+                        <div id="admin-contenedor-referencia">
+                            <label id="admin-label-referencia" style="font-size:0.8rem; font-weight:bold; display:block; margin-bottom:4px;">Últimos 4 dígitos de Referencia</label>
+                            <input type="text" id="admin-pago-referencia" maxlength="4" placeholder="Ej: 4582" class="input-form" required>
+                        </div>
+
+                        <div>
+                            <label style="font-size:0.8rem; font-weight:bold; display:block; margin-bottom:4px; color:#374151;">Estado del Registro</label>
+                            <select id="admin-pago-destino" class="input-form" style="font-weight: bold; color: #006412;">
+                                <option value="revision">Enviar a Pagos en Revisión</option>
+                                <option value="aprobado">Aprobar Directamente (Contabilidad)</option>
+                            </select>
+                        </div>
+
+                        <button type="submit" class="btn-primario" style="background: #006412; color: white;">Registrar Pago</button>
+                    </form>
+                </div>
+            </div>
+        </div>
 
         <!-- MODALES DE REGISTRO, DETALLES Y ELIMINAR -->
         <div class="modal-overlay" id="modal-cliente" style="display: none; z-index: 2000;">
@@ -476,7 +555,6 @@
                 </div>
             </div>
         </div>
-
 
         <div class="modal-overlay" id="modal-colecta" style="display: none; z-index: 2500;">
             <div class="modal-box" style="max-width: 400px;">

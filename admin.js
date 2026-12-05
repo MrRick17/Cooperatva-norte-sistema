@@ -74,7 +74,6 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!docSnap.exists) return;
 
             const data = docSnap.data();
-            // Si ya fue migrado o no hay arreglos viejos, no hace nada
             if (data.migradoV2 === true) return;
 
             const viejosClientes = data.listaAfiliados || [];
@@ -87,7 +86,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const batch = db.batch();
 
-            // 1. Migrar afiliados y extraer los que estaban en revisión
             viejosClientes.forEach(c => {
                 const clienteLimpio = { ...c };
                 
@@ -134,7 +132,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 batch.set(afRef, clienteLimpio);
             });
 
-            // 2. Migrar historial de pagos ya aprobados
             viejosPagos.forEach(p => {
                 const pId = p.idPago || (Date.now() + Math.floor(Math.random() * 10000));
                 const pagoRef = colPagos.doc(String(pId));
@@ -145,7 +142,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 });
             });
 
-            // Marcar como migrado sin borrar los datos originales como respaldo
             batch.set(refDirectorio, { migradoV2: true }, { merge: true });
             await batch.commit();
             mostrarToast("Sistema Actualizado", "Tus datos anteriores se migraron de forma segura.");
@@ -206,7 +202,6 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         };
 
-        // Escuchar colección de Afiliados
         colAfiliados.onSnapshot((snapshot) => {
             clientes = snapshot.docs.map(doc => doc.data());
             afiliadosCargados = true;
@@ -217,7 +212,6 @@ document.addEventListener('DOMContentLoaded', () => {
             mostrarToast("❌ Error", "No se pudieron cargar los afiliados.");
         });
 
-        // Escuchar colección de Pagos (separando revisión y aprobados)
         colPagos.onSnapshot((snapshot) => {
             const todosLosPagos = snapshot.docs.map(doc => doc.data());
             pagosEnRevision = todosLosPagos.filter(p => p.estado === 'revision');
@@ -235,7 +229,6 @@ document.addEventListener('DOMContentLoaded', () => {
         const hoy = new Date();
         const inicioDeMesActual = new Date(hoy.getFullYear(), hoy.getMonth(), 1).getTime();
 
-        // Actualizar visualmente estado al día / atrasado y sincronizar solo si cambió
         clientes.forEach(c => {
             const tienePagoEnRevision = pagosEnRevision.some(p => p.clienteId == c.id || p.cedula === c.cedula);
             if (tienePagoEnRevision) {
@@ -380,7 +373,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const batch = db.batch();
 
-            // 1. Actualizar documento del pago a 'aprobado'
             const pagoRef = colPagos.doc(String(idPago));
             batch.update(pagoRef, {
                 estado: 'aprobado',
@@ -390,7 +382,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 ahorrosUSD: ahorrosUSD
             });
 
-            // 2. Actualizar vencimiento del afiliado si existe
             if (cliente) {
                 const baseTime = cliente.fechaVencimiento || Date.now();
                 const nuevoVencimiento = baseTime + (meses * 28 * 24 * 60 * 60 * 1000);
@@ -778,7 +769,7 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     // =========================================================
-    // VISTA: DIRECTORIO DE AFILIADOS
+    // VISTA: DIRECTORIO DE AFILIADOS (CON REPORTAR PAGO)
     // =========================================================
     const renderizarDirectorio = (filtro = '') => {
         const grid = document.getElementById('grid-admin-clientes');
@@ -817,6 +808,11 @@ document.addEventListener('DOMContentLoaded', () => {
                     <div class="cliente-servicios" style="background:#F9FAFB; padding:10px; border-radius:8px; margin-top:12px;">
                         <p style="margin:0; font-size:0.82rem;"><i class="fa-solid fa-calendar" style="color:#006412;"></i> Vence: <strong>${new Date(c.fechaVencimiento).toLocaleDateString('es-ES')}</strong></p>
                     </div>
+                    <div style="margin-top: 12px;">
+                        <button class="btn-accion-cliente" onclick="abrirModalPagoAdmin(${c.id}, '${(c.nombre || '').replace(/'/g, "\\'")}')" style="background:#006412; color:white; border:none; border-radius: 8px; padding: 10px 0; cursor: pointer; font-weight:600;">
+                            <i class="fa-solid fa-file-invoice-dollar"></i> Reportar Pago
+                        </button>
+                    </div>
                 </div>
             `;
         });
@@ -824,6 +820,197 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.getElementById('buscador-admin-clientes')?.addEventListener('input', (e) => renderizarDirectorio(e.target.value));
 
+    // =========================================================
+    // LÓGICA DEL MODAL REPORTAR PAGO EN ADMIN
+    // =========================================================
+    const modalPagoAdmin = document.getElementById('modal-pago-admin');
+    const adminInputUsd = document.getElementById('admin-pago-monto-usd');
+    const adminInputBs = document.getElementById('admin-pago-monto-bs');
+    const adminInputTasa = document.getElementById('admin-pago-tasa-manual');
+    const adminSelectMetodo = document.getElementById('admin-pago-metodo');
+    const adminContenedorRef = document.getElementById('admin-contenedor-referencia');
+    const adminInputRef = document.getElementById('admin-pago-referencia');
+    const adminLabelRef = document.getElementById('admin-label-referencia');
+
+    window.abrirModalPagoAdmin = (id, nombre) => {
+        const cliente = clientes.find(c => c.id == id);
+        document.getElementById('admin-pago-cliente-id').value = id;
+        document.getElementById('admin-pago-cliente-nombre').textContent = nombre;
+        
+        const hoy = new Date().toISOString().split('T')[0];
+        document.getElementById('admin-pago-fecha-reporte').value = hoy;
+        document.getElementById('admin-pago-fecha-real').value = hoy;
+        
+        let cuotaMensual = 10;
+        if (cliente) {
+            const montoFunerario = (cliente.numeroAsociado == '1974') ? 10 : 5;
+            const baseFunerario = (cliente.tieneFunerario !== false) ? montoFunerario : 0;
+            cuotaMensual = baseFunerario + 2 + (cliente.tieneCremacion ? 7 : 2) + 1;
+        }
+
+        const inputMeses = document.getElementById('admin-pago-meses');
+        if (inputMeses) {
+            inputMeses.value = 1;
+            inputMeses.setAttribute('data-cuota', cuotaMensual);
+        }
+        
+        if (adminInputUsd) adminInputUsd.value = cuotaMensual;
+        if (adminInputBs) adminInputBs.value = '';
+        if (adminInputTasa) adminInputTasa.value = '';
+        if (adminInputRef) adminInputRef.value = '';
+        if (document.getElementById('admin-pago-factura')) document.getElementById('admin-pago-factura').value = '';
+        if (adminSelectMetodo) adminSelectMetodo.value = 'pago_movil';
+        if (document.getElementById('admin-pago-destino')) document.getElementById('admin-pago-destino').value = 'revision';
+        
+        actualizarCamposMetodoAdmin('pago_movil');
+        if (modalPagoAdmin) modalPagoAdmin.style.display = 'flex';
+    };
+
+    document.getElementById('admin-pago-meses')?.addEventListener('input', (e) => {
+        const meses = parseInt(e.target.value) || 1;
+        const cuota = parseFloat(e.target.getAttribute('data-cuota')) || 10;
+        if (adminInputUsd) {
+            adminInputUsd.value = (cuota * meses).toFixed(2);
+            const tasa = parseFloat(adminInputTasa.value) || 0;
+            if (tasa > 0 && adminInputBs) adminInputBs.value = (parseFloat(adminInputUsd.value) * tasa).toFixed(2);
+        }
+    });
+
+    function actualizarCamposMetodoAdmin(metodo) {
+        if (metodo === 'efectivo') {
+            adminContenedorRef.style.display = 'none';
+            adminInputRef.removeAttribute('required');
+        } else {
+            adminContenedorRef.style.display = 'block';
+            adminInputRef.setAttribute('required', 'true');
+            if (metodo === 'pago_movil') {
+                adminLabelRef.textContent = 'Últimos 4 dígitos de Referencia';
+                adminInputRef.placeholder = 'Ej: 4582';
+                adminInputRef.setAttribute('maxlength', '4');
+            } else {
+                adminLabelRef.textContent = 'Número Completo de Referencia';
+                adminInputRef.placeholder = 'Ej: 000123456789';
+                adminInputRef.removeAttribute('maxlength');
+            }
+        }
+    }
+
+    adminSelectMetodo?.addEventListener('change', (e) => actualizarCamposMetodoAdmin(e.target.value));
+
+    adminInputTasa?.addEventListener('input', () => {
+        if (adminInputUsd.value) {
+            adminInputBs.value = parseFloat((parseFloat(adminInputUsd.value) * parseFloat(adminInputTasa.value)).toFixed(6));
+        }
+    });
+
+    adminInputUsd?.addEventListener('input', () => {
+        const tasa = parseFloat(adminInputTasa.value) || 0;
+        if (tasa > 0) adminInputBs.value = parseFloat((parseFloat(adminInputUsd.value) * tasa).toFixed(6));
+    });
+
+    adminInputBs?.addEventListener('input', () => {
+        const tasa = parseFloat(adminInputTasa.value) || 0;
+        if (tasa > 0) adminInputUsd.value = parseFloat((parseFloat(adminInputBs.value) / tasa).toFixed(6));
+    });
+
+    document.getElementById('cerrar-modal-pago-admin')?.addEventListener('click', () => {
+        if (modalPagoAdmin) modalPagoAdmin.style.display = 'none';
+    });
+
+    document.getElementById('form-pago-admin')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+
+        const btnSubmit = e.target.querySelector('button[type="submit"]');
+        const originalText = btnSubmit.innerHTML;
+
+        const id = document.getElementById('admin-pago-cliente-id').value;
+        const montoFinalUSD = parseFloat(adminInputUsd.value) || 0;
+        const tasaManualSeleccionada = parseFloat(adminInputTasa.value) || 0;
+        const fechaReporte = document.getElementById('admin-pago-fecha-reporte').value;
+        const fechaReal = document.getElementById('admin-pago-fecha-real').value;
+        const meses = parseInt(document.getElementById('admin-pago-meses').value) || 1;
+        const metodo = adminSelectMetodo.value;
+        const referencia = metodo === 'efectivo' ? 'N/A' : adminInputRef.value.trim();
+        const numeroFactura = document.getElementById('admin-pago-factura').value.trim();
+        const destinoEstado = document.getElementById('admin-pago-destino').value;
+
+        if (tasaManualSeleccionada <= 0) {
+            mostrarToast("Error", "Ingresa una tasa válida mayor a 0.");
+            return;
+        }
+
+        const cliente = clientes.find(c => c.id == id);
+        if (cliente && montoFinalUSD > 0) {
+            btnSubmit.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Guardando...';
+            btnSubmit.disabled = true;
+
+            try {
+                const idPagoNuevo = Date.now();
+                const tieneFunerario = cliente.tieneFunerario !== false;
+                const montoFunerario = (cliente.numeroAsociado == '1974') ? 10 : 5;
+                const funerarioUSD = tieneFunerario ? (montoFunerario * meses) : 0;
+                const adminUSD = 2 * meses;
+                const proteccionUSD = (cliente.tieneCremacion ? 7 : 2) * meses;
+                const ahorrosUSD = Math.max(0, montoFinalUSD - funerarioUSD - adminUSD - proteccionUSD);
+
+                const datosPago = {
+                    idPago: idPagoNuevo,
+                    clienteId: cliente.id,
+                    clienteNombre: cliente.nombre,
+                    cedula: cliente.cedula,
+                    numeroAsociado: cliente.numeroAsociado || '',
+                    tieneFunerario: tieneFunerario,
+                    tieneCremacion: cliente.tieneCremacion === true,
+                    numeroFactura: numeroFactura || 'S/N',
+                    fechaPagoReporte: fechaReporte,
+                    fechaPagoReal: fechaReal,
+                    meses: meses,
+                    metodo: metodo,
+                    referencia: referencia,
+                    montoTotalUSD: montoFinalUSD,
+                    funerarioUSD: funerarioUSD,
+                    adminUSD: adminUSD,
+                    proteccionUSD: proteccionUSD,
+                    ahorrosUSD: ahorrosUSD,
+                    tasaManual: tasaManualSeleccionada,
+                    estado: destinoEstado
+                };
+
+                if (destinoEstado === 'aprobado') {
+                    const batch = db.batch();
+                    batch.set(colPagos.doc(String(idPagoNuevo)), datosPago);
+
+                    const baseTime = cliente.fechaVencimiento || Date.now();
+                    const nuevoVencimiento = baseTime + (meses * 28 * 24 * 60 * 60 * 1000);
+                    batch.update(colAfiliados.doc(String(cliente.id)), {
+                        estado: 'aldia',
+                        montoPendiente: 0,
+                        montoAprobadoHistorial: (cliente.montoAprobadoHistorial || 0) + montoFinalUSD,
+                        fechaVencimiento: nuevoVencimiento
+                    });
+
+                    await batch.commit();
+                    mostrarToast("¡Pago Aprobado!", "Registrado directamente en contabilidad.");
+                } else {
+                    await colPagos.doc(String(idPagoNuevo)).set(datosPago);
+                    mostrarToast("¡Pago Reportado!", "Enviado a la pestaña de Pagos en Revisión.");
+                }
+
+                if (modalPagoAdmin) modalPagoAdmin.style.display = 'none';
+                e.target.reset();
+            } catch (error) {
+                console.error(error);
+                mostrarToast("❌ Error", "No se pudo registrar el pago.");
+            } finally {
+                btnSubmit.innerHTML = originalText;
+                btnSubmit.disabled = false;
+            }
+        }
+    });
+
+    // =========================================================
+    // GESTIÓN DE AFILIADOS (CREAR, EDITAR, ELIMINAR, EXCEL)
+    // =========================================================
     let clienteEliminarId = null;
     const modalEliminar = document.getElementById('modal-eliminar-afiliado');
     window.confirmarEliminar = (id) => {
@@ -875,7 +1062,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     window.editarCliente = (id) => {
-        const c = clientes.find(item => item.id === id);
+        const c = clientes.find(item => item.id == id);
         if(!c) return;
 
         document.getElementById('cli-id-editar').value = c.id;
@@ -1060,7 +1247,6 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
-    // Iniciar migración y luego activar escuchas en tiempo real
     verificarYMigrarDatosAntiguos().then(() => {
         escucharFinanzasEnTiempoReal();
         escucharNubeEnTiempoReal();
