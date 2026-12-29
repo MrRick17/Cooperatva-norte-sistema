@@ -133,7 +133,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (cliente) {
             const montoFunerario = (cliente.numeroAsociado == '1974') ? 10 : 5;
             const baseFunerario = (cliente.tieneFunerario !== false) ? montoFunerario : 0;
-            cuotaMensual = baseFunerario + 2 + (cliente.tieneCremacion ? 7 : 2) + 1;
+            const baseProteccion = (cliente.tieneFunerario !== false) ? (cliente.tieneCremacion ? 7 : 2) : 2;
+            cuotaMensual = baseFunerario + 2 + baseProteccion + 1;
         }
 
         const inputMeses = document.getElementById('pago-meses');
@@ -241,7 +242,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const montoFunerario = (cliente.numeroAsociado == '1974') ? 10 : 5;
                 const funerarioUSD = tieneFunerario ? (montoFunerario * meses) : 0;
                 const adminUSD = 2 * meses;
-                const proteccionUSD = (cliente.tieneCremacion ? 7 : 2) * meses;
+                const proteccionUSD = tieneFunerario ? ((cliente.tieneCremacion ? 7 : 2) * meses) : 0;
                 const ahorrosUSD = Math.max(0, montoFinalUSD - funerarioUSD - adminUSD - proteccionUSD);
 
                 await colPagos.doc(String(idPagoNuevo)).set({

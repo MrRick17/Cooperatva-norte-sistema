@@ -97,7 +97,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     const montoFunerario = (c.numeroAsociado == '1974') ? 10 : 5;
                     const funerarioUSD = tieneFunerario ? (montoFunerario * meses) : 0;
                     const adminUSD = 2 * meses;
-                    const proteccionUSD = (c.tieneCremacion ? 7 : 2) * meses;
+                    const proteccionUSD = tieneFunerario ? ((c.tieneCremacion ? 7 : 2) * meses) : 0;
                     const ahorrosUSD = Math.max(0, monto - funerarioUSD - adminUSD - proteccionUSD);
 
                     const pagoRevRef = colPagos.doc(String(idPagoRev));
@@ -321,7 +321,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const funerarioUSD = tieneFunerario ? (montoFunerario * meses) : 0;
         const adminUSD = 2 * meses;
-        const proteccionUSD = (tieneCremacion ? 7 : 2) * meses;
+        const proteccionUSD = tieneFunerario ? ((tieneCremacion ? 7 : 2) * meses) : 0;
         const ahorrosUSD = Math.max(0, total - funerarioUSD - adminUSD - proteccionUSD);
         
         const html = `
@@ -368,7 +368,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const funerarioUSD = tieneFunerario ? (montoFunerario * meses) : 0;
             const adminUSD = 2 * meses;
-            const proteccionUSD = (tieneCremacion ? 7 : 2) * meses;
+            const proteccionUSD = tieneFunerario ? ((tieneCremacion ? 7 : 2) * meses) : 0;
             const ahorrosUSD = Math.max(0, montoReportado - funerarioUSD - adminUSD - proteccionUSD);
 
             const batch = db.batch();
@@ -845,7 +845,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (cliente) {
             const montoFunerario = (cliente.numeroAsociado == '1974') ? 10 : 5;
             const baseFunerario = (cliente.tieneFunerario !== false) ? montoFunerario : 0;
-            cuotaMensual = baseFunerario + 2 + (cliente.tieneCremacion ? 7 : 2) + 1;
+            const baseProteccion = (cliente.tieneFunerario !== false) ? (cliente.tieneCremacion ? 7 : 2) : 2;
+            cuotaMensual = baseFunerario + 2 + baseProteccion + 1;
         }
 
         const inputMeses = document.getElementById('admin-pago-meses');
@@ -950,7 +951,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const montoFunerario = (cliente.numeroAsociado == '1974') ? 10 : 5;
                 const funerarioUSD = tieneFunerario ? (montoFunerario * meses) : 0;
                 const adminUSD = 2 * meses;
-                const proteccionUSD = (cliente.tieneCremacion ? 7 : 2) * meses;
+                const proteccionUSD = tieneFunerario ? ((cliente.tieneCremacion ? 7 : 2) * meses) : 0;
                 const ahorrosUSD = Math.max(0, montoFinalUSD - funerarioUSD - adminUSD - proteccionUSD);
 
                 const datosPago = {
@@ -1157,30 +1158,81 @@ document.addEventListener('DOMContentLoaded', () => {
     // =========================================================
     // EDITAR Y ELIMINAR PAGOS DEL HISTORIAL CONTABLE
     // =========================================================
+    const campoEditar = (id) => document.getElementById('edit-pago-' + id);
+    const redondear = (n) => parseFloat(n.toFixed(6));
+
+    function actualizarCamposMetodoEditar(metodo) {
+        const contenedor = campoEditar('contenedor-referencia');
+        const label = campoEditar('label-referencia');
+        const input = campoEditar('referencia');
+
+        if (metodo === 'efectivo') {
+            contenedor.style.display = 'none';
+            input.removeAttribute('required');
+            return;
+        }
+        contenedor.style.display = 'block';
+        input.setAttribute('required', 'true');
+        if (metodo === 'pago_movil') {
+            label.textContent = 'Últimos 4 dígitos de Referencia';
+            input.setAttribute('maxlength', '4');
+        } else {
+            label.textContent = 'Número Completo de Referencia';
+            input.removeAttribute('maxlength');
+        }
+    }
+
+    const recalcularBsEditar = () => {
+        const usd = parseFloat(campoEditar('usd').value);
+        const tasa = parseFloat(campoEditar('tasa').value);
+        if (usd >= 0 && tasa > 0) campoEditar('bs').value = redondear(usd * tasa);
+    };
+
     window.abrirModalEditarPago = (idPago) => {
         const pago = pagosAprobados.find(p => p.idPago === idPago);
         if(!pago) return;
-        const cliente = clientes.find(c => c.cedula === pago.cedula);
-        const tieneFunerario = cliente ? (cliente.tieneFunerario !== false) : true;
-        const tieneCremacion = cliente ? (cliente.tieneCremacion === true) : false;
-        const montoFunerario = (cliente && cliente.numeroAsociado == '1974') ? 10 : 5;
-        const cuotaMensual = (tieneFunerario ? montoFunerario : 0) + 2 + (tieneCremacion ? 7 : 2) + 1;
+        const cliente = clientes.find(c => c.id == pago.clienteId || c.cedula === pago.cedula);
+        const datos = cliente || pago;
+        const tieneFunerario = datos.tieneFunerario !== false;
+        const tieneCremacion = datos.tieneCremacion === true;
+        const montoFunerario = (datos.numeroAsociado == '1974') ? 10 : 5;
+        const cuotaMensual = (tieneFunerario ? montoFunerario + (tieneCremacion ? 7 : 2) : 2) + 2 + 1;
 
-        document.getElementById('edit-pago-id').value = pago.idPago;
-        document.getElementById('edit-pago-usd').value = pago.montoTotalUSD.toFixed(2);
-        document.getElementById('edit-pago-tasa').value = pago.tasaManual || 1;
-        document.getElementById('edit-pago-factura').value = pago.numeroFactura || '';
-        
-        const inputMeses = document.getElementById('edit-pago-meses');
+        campoEditar('id').value = pago.idPago;
+        campoEditar('fecha-reporte').value = pago.fechaPagoReporte || '';
+        campoEditar('fecha-real').value = pago.fechaPagoReal || pago.fechaPagoReporte || '';
+        campoEditar('usd').value = redondear(pago.montoTotalUSD || 0);
+        campoEditar('tasa').value = pago.tasaManual || 1;
+        campoEditar('factura').value = pago.numeroFactura || '';
+        campoEditar('metodo').value = pago.metodo || 'efectivo';
+        campoEditar('referencia').value = (pago.referencia && pago.referencia !== 'N/A') ? pago.referencia : '';
+        recalcularBsEditar();
+        actualizarCamposMetodoEditar(campoEditar('metodo').value);
+
+        const inputMeses = campoEditar('meses');
         inputMeses.value = pago.meses || 1;
         inputMeses.setAttribute('data-cuota', cuotaMensual);
         document.getElementById('modal-editar-pago').style.display = 'flex';
     };
 
-    document.getElementById('edit-pago-meses')?.addEventListener('input', (e) => {
+    campoEditar('meses')?.addEventListener('input', (e) => {
         const meses = parseInt(e.target.value) || 1;
         const cuotaBase = parseFloat(e.target.getAttribute('data-cuota')) || 0;
-        if (cuotaBase > 0) document.getElementById('edit-pago-usd').value = (cuotaBase * meses).toFixed(2);
+        if (cuotaBase > 0) {
+            campoEditar('usd').value = redondear(cuotaBase * meses);
+            recalcularBsEditar();
+        }
+    });
+    campoEditar('usd')?.addEventListener('input', recalcularBsEditar);
+    campoEditar('tasa')?.addEventListener('input', recalcularBsEditar);
+    campoEditar('bs')?.addEventListener('input', () => {
+        const bs = parseFloat(campoEditar('bs').value);
+        const tasa = parseFloat(campoEditar('tasa').value);
+        if (bs >= 0 && tasa > 0) campoEditar('usd').value = redondear(bs / tasa);
+    });
+    campoEditar('metodo')?.addEventListener('change', (e) => {
+        campoEditar('referencia').value = '';
+        actualizarCamposMetodoEditar(e.target.value);
     });
 
     document.getElementById('cerrar-modal-editar-pago')?.addEventListener('click', () => {
@@ -1191,38 +1243,66 @@ document.addEventListener('DOMContentLoaded', () => {
         e.preventDefault();
         const btnSubmit = e.target.querySelector('button[type="submit"]');
         const originalText = btnSubmit.innerHTML;
+
+        const idPago = parseInt(campoEditar('id').value);
+        const nuevoUSD = parseFloat(campoEditar('usd').value) || 0;
+        const nuevaTasa = parseFloat(campoEditar('tasa').value) || 0;
+        const nuevosMeses = parseInt(campoEditar('meses').value) || 1;
+        const nuevoMetodo = campoEditar('metodo').value;
+
+        if (nuevoUSD <= 0 || nuevaTasa <= 0) {
+            mostrarToast("Error", "El monto y la tasa deben ser mayores a 0.");
+            return;
+        }
+
         btnSubmit.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Guardando...';
         btnSubmit.disabled = true;
 
         try {
-            const idPago = parseInt(document.getElementById('edit-pago-id').value);
-            const nuevoUSD = parseFloat(document.getElementById('edit-pago-usd').value) || 0;
-            const nuevaTasa = parseFloat(document.getElementById('edit-pago-tasa').value) || 0;
-            const nuevosMeses = parseInt(document.getElementById('edit-pago-meses').value) || 1;
-            const nuevaFactura = document.getElementById('edit-pago-factura').value.trim();
-
             const pago = pagosAprobados.find(p => p.idPago === idPago);
             if (pago) {
-                const cliente = clientes.find(c => c.cedula === pago.cedula);
-                const tieneFunerario = cliente ? (cliente.tieneFunerario !== false) : true;
-                const tieneCremacion = cliente ? (cliente.tieneCremacion === true) : false;
-                const montoFunerario = (cliente && cliente.numeroAsociado == '1974') ? 10 : 5;
+                const cliente = clientes.find(c => c.id == pago.clienteId || c.cedula === pago.cedula);
+                const datos = cliente || pago;
+                const tieneFunerario = datos.tieneFunerario !== false;
+                const tieneCremacion = datos.tieneCremacion === true;
+                const montoFunerario = (datos.numeroAsociado == '1974') ? 10 : 5;
                 const funerarioUSD = tieneFunerario ? (montoFunerario * nuevosMeses) : 0;
                 const adminUSD = 2 * nuevosMeses;
-                const proteccionUSD = (tieneCremacion ? 7 : 2) * nuevosMeses;
+                const proteccionUSD = tieneFunerario ? ((tieneCremacion ? 7 : 2) * nuevosMeses) : 0;
                 const ahorrosUSD = Math.max(0, nuevoUSD - funerarioUSD - adminUSD - proteccionUSD);
 
-                await colPagos.doc(String(idPago)).update({
+                const batch = db.batch();
+                batch.update(colPagos.doc(String(idPago)), {
+                    fechaPagoReporte: campoEditar('fecha-reporte').value,
+                    fechaPagoReal: campoEditar('fecha-real').value,
+                    numeroFactura: campoEditar('factura').value.trim(),
+                    metodo: nuevoMetodo,
+                    referencia: nuevoMetodo === 'efectivo' ? 'N/A' : campoEditar('referencia').value.trim(),
                     montoTotalUSD: nuevoUSD,
                     tasaManual: nuevaTasa,
                     meses: nuevosMeses,
+                    tieneFunerario: tieneFunerario,
+                    tieneCremacion: tieneCremacion,
                     funerarioUSD: funerarioUSD,
                     adminUSD: adminUSD,
                     proteccionUSD: proteccionUSD,
-                    ahorrosUSD: ahorrosUSD,
-                    numeroFactura: nuevaFactura
+                    ahorrosUSD: ahorrosUSD
                 });
 
+                // Ajusta al afiliado solo por la diferencia con el pago anterior
+                if (cliente) {
+                    const difMeses = nuevosMeses - (parseInt(pago.meses) || 1);
+                    const difUSD = nuevoUSD - (parseFloat(pago.montoTotalUSD) || 0);
+                    const cambios = {
+                        montoAprobadoHistorial: (cliente.montoAprobadoHistorial || 0) + difUSD
+                    };
+                    if (difMeses !== 0 && cliente.fechaVencimiento) {
+                        cambios.fechaVencimiento = cliente.fechaVencimiento + (difMeses * 28 * 24 * 60 * 60 * 1000);
+                    }
+                    batch.update(colAfiliados.doc(String(cliente.id)), cambios);
+                }
+
+                await batch.commit();
                 document.getElementById('modal-editar-pago').style.display = 'none';
                 mostrarToast("Pago Actualizado", "La contabilidad se recalculó.");
             }
