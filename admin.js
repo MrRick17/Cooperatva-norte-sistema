@@ -527,6 +527,12 @@ document.addEventListener('DOMContentLoaded', () => {
         document.getElementById('kpi-cont-pmovil').textContent = `${formatoMoneda(totPMovilBs)} Bs`;
         document.getElementById('kpi-cont-transf').textContent = `${formatoMoneda(totTransfBs)} Bs`;
         document.getElementById('kpi-cont-efectivo').textContent = `${formatoMoneda(totEfectivoBs)} Bs`;
+
+        const colectaMesBs = historialColectas
+            .filter(c => c.fecha && c.fecha.startsWith(mesSeleccionado))
+            .reduce((acc, c) => acc + (parseFloat(c.monto) || 0), 0);
+        document.getElementById('kpi-cont-transf-colecta').textContent = `${formatoMoneda(totTransfBs + colectaMesBs)} Bs`;
+        document.getElementById('kpi-cont-colecta').textContent = `Colecta: ${formatoMoneda(colectaMesBs)} Bs`;
     };
 
     document.getElementById('filtro-mes-contabilidad')?.addEventListener('change', renderizarContabilidad);
